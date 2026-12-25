@@ -27,6 +27,17 @@ import {
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
+  PORT_POLL_INTERVAL_MS,
+  PORT_PROBE_TIMEOUT_MS,
+  READY_BUDGET_HEADER,
+  SingleFlight,
+  awaitWithinBudget,
+  pollPortUntilReady,
+  readyDeadlineFromHeader,
+  stripReadyBudgetHeader,
+  type ReadyDeadline,
+} from "./ready-budget";
+import {
   ContainerUnavailableError,
   PayloadTooLargeError,
   RestoreState,
@@ -75,6 +86,7 @@ const CONTAINER_RETRY_BASE_DELAY_MS = 750;
 export class AccountGoApiContainer extends Container<Env> {
   private readonly restoreState = new RestoreState();
   private readonly host: ContainerHost;
+  private readonly portsReadyFlight = new SingleFlight<void>();
   private initPromise: Promise<void> | null = null;
   private loggedMismatch = false;
 
@@ -125,13 +137,37 @@ export class AccountGoApiContainer extends Container<Env> {
     }
   }
 
-  private async ensurePortsReady(): Promise<void> {
+  private ensurePortsReady(): Promise<void> {
+    const flight = this.portsReadyFlight.run(() => this.startAndPollPorts());
+    // Keep-alive only. Correctness does not depend on this: the next request joins the same flight.
+    this.ctx.waitUntil(flight.catch(() => {}));
+    return flight;
+  }
+
+  private async startAndPollPorts(): Promise<void> {
     // A container that is not running comes back empty; it must be restored before it serves anything.
-    if (!this.container.running) this.invalidate("container is starting");
-    await this.startAndWaitForPorts({
-      ports: CONTAINER_PORT,
-      cancellationOptions: { portReadyTimeoutMS: PORT_READY_TIMEOUT_MS },
+    if (!this.container.running) {
+      this.invalidate("container is starting");
+      await this.start();
+    }
+    const container = this.container;
+    await pollPortUntilReady({
+      port: CONTAINER_PORT,
+      deadlineAt: Date.now() + PORT_READY_TIMEOUT_MS,
+      pollIntervalMs: PORT_POLL_INTERVAL_MS,
+      probeTimeoutMs: PORT_PROBE_TIMEOUT_MS,
+      probe: async () => {
+        const probe = await container.getTcpPort(CONTAINER_PORT).fetch(`http://127.0.0.1:${CONTAINER_PORT}/`, {
+          method: "GET",
+          signal: AbortSignal.timeout(PORT_PROBE_TIMEOUT_MS),
+        });
+        void probe.body?.cancel();
+      },
     });
+  }
+
+  private waitForReadyBudget<T>(work: Promise<T>, deadline: ReadyDeadline | undefined): Promise<T> {
+    return deadline ? awaitWithinBudget(work, deadline) : work;
   }
 
   /**
@@ -260,6 +296,7 @@ export class AccountGoApiContainer extends Container<Env> {
     const cold = !this.restored;
     const scrubbedRoute = scrubPathForLog(url.pathname);
     const readyTiming: ReadyTiming = { readyMs: 0 };
+    const readyDeadline = readyDeadlineFromHeader(request.headers.get(READY_BUDGET_HEADER));
 
     const finish = (response: Response, extra: TimingSegment[] = []): Response => {
       const workerMs = Date.now() - workerStarted;
@@ -325,7 +362,7 @@ export class AccountGoApiContainer extends Container<Env> {
     if (!shouldSkipPortsReady(this.container.running, this.restored)) {
       try {
         const readyStarted = Date.now();
-        await this.ensurePortsReady();
+        await this.waitForReadyBudget(this.ensurePortsReady(), readyDeadline);
         readyTiming.readyMs += Date.now() - readyStarted;
       } catch (err) {
         console.error("[worker] Container startup timed out or failed:", err);
@@ -338,7 +375,7 @@ export class AccountGoApiContainer extends Container<Env> {
     // 2. Build check (single-flight across concurrent requests)
     if (!this.restored) {
       try {
-        await this.ensureInitialized(readyTiming);
+        await this.waitForReadyBudget(this.ensureInitialized(readyTiming), readyDeadline);
       } catch (prepErr: unknown) {
         if (prepErr instanceof BuildMismatchError) {
           return finish(
@@ -365,6 +402,7 @@ export class AccountGoApiContainer extends Container<Env> {
     cleanHeaders.delete("x-container-name");
     cleanHeaders.delete("x-internal-key");
     cleanHeaders.delete("x-restart-container");
+    cleanHeaders.delete(READY_BUDGET_HEADER);
 
     const httpUrl = request.url.replace(/^https:/i, "http:");
     const maxBytes = maxRequestBodyBytesForRoute(url.pathname, request.method);
@@ -380,6 +418,10 @@ export class AccountGoApiContainer extends Container<Env> {
         requireRestored: true,
         readyTiming,
         reach,
+        readyDeadline,
+        awaitBudget: readyDeadline
+          ? (work) => awaitWithinBudget(work, readyDeadline)
+          : undefined,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,
@@ -487,7 +529,10 @@ async function verifyTurnstile(
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return stripInternalResponseHeaders(await handleWorkerFetch(request, env, ctx));
+    const headers = new Headers(request.headers);
+    stripReadyBudgetHeader(headers);
+    const cleaned = new Request(request, { headers });
+    return stripInternalResponseHeaders(await handleWorkerFetch(cleaned, env, ctx));
   },
 };
 

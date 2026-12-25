@@ -19,6 +19,13 @@ import {
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
+  READY_BUDGET_HEADER,
+  SingleFlight,
+  awaitWithinBudget,
+  readyDeadlineFromHeader,
+  type ReadyDeadline,
+} from "./ready-budget";
+import {
   ContainerUnavailableError,
   PayloadTooLargeError,
   RestoreState,
@@ -62,6 +69,7 @@ const PORT_PROBE_TIMEOUT_MS = 3_000;
 export class AccountGoApiContainerV2 extends DurableObject<Env> {
   private readonly restoreState = new RestoreState();
   private readonly host: ContainerHost;
+  private readonly portsReadyFlight = new SingleFlight<void>();
   private initPromise: Promise<void> | null = null;
   private loggedMismatch = false;
   /** Pool this object serves (from the Worker's pool header); decides the instance size at start(). */
@@ -183,9 +191,18 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
       : new Error(`Container port ${CONTAINER_PORT} not ready within ${PORT_READY_TIMEOUT_MS}ms`);
   }
 
-  private async ensurePortsReady(): Promise<void> {
-    await this.ensureContainerStarted();
-    await this.waitForPortReady();
+  private ensurePortsReady(): Promise<void> {
+    const flight = this.portsReadyFlight.run(async () => {
+      await this.ensureContainerStarted();
+      await this.waitForPortReady();
+    });
+    // Keep-alive only. The next request joins this flight if start-up is still running.
+    this.ctx.waitUntil(flight.catch(() => {}));
+    return flight;
+  }
+
+  private waitForReadyBudget<T>(work: Promise<T>, deadline: ReadyDeadline | undefined): Promise<T> {
+    return deadline ? awaitWithinBudget(work, deadline) : work;
   }
 
   private isContainerRunning(): boolean {
@@ -315,6 +332,7 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
     const cold = !this.restored;
     const scrubbedRoute = scrubPathForLog(url.pathname);
     const readyTiming: ReadyTiming = { readyMs: 0 };
+    const readyDeadline = readyDeadlineFromHeader(request.headers.get(READY_BUDGET_HEADER));
 
     const finish = (response: Response, extra: TimingSegment[] = []): Response => {
       const workerMs = Date.now() - workerStarted;
@@ -376,7 +394,7 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
     if (!shouldSkipPortsReady(this.isContainerRunning(), this.restored)) {
       try {
         const readyStarted = Date.now();
-        await this.ensurePortsReady();
+        await this.waitForReadyBudget(this.ensurePortsReady(), readyDeadline);
         readyTiming.readyMs += Date.now() - readyStarted;
       } catch (err) {
         console.error("[worker-v2] Container startup timed out or failed:", err);
@@ -388,7 +406,7 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
 
     if (!this.restored) {
       try {
-        await this.ensureInitialized(readyTiming);
+        await this.waitForReadyBudget(this.ensureInitialized(readyTiming), readyDeadline);
       } catch (prepErr: unknown) {
         if (prepErr instanceof BuildMismatchError) {
           return finish(
@@ -415,6 +433,7 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
     cleanHeaders.delete(CAPACITY_POOL_HEADER);
     cleanHeaders.delete("x-internal-key");
     cleanHeaders.delete("x-restart-container");
+    cleanHeaders.delete(READY_BUDGET_HEADER);
 
     const httpUrl = request.url.replace(/^https:/i, "http:");
     const maxBytes = maxRequestBodyBytesForRoute(url.pathname, request.method);
@@ -430,6 +449,10 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
         requireRestored: true,
         readyTiming,
         reach,
+        readyDeadline,
+        awaitBudget: readyDeadline
+          ? (work) => awaitWithinBudget(work, readyDeadline)
+          : undefined,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,

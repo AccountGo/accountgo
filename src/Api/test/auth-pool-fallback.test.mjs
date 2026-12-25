@@ -85,7 +85,7 @@ test("V2 pre-dispatch 503 replays once on V1 with identical method, body, and he
   assert.deepEqual(await res.json(), { accessToken: "v1-ok" });
 
   assert.equal(logs.length, 1);
-  assert.equal(logs[0], "[worker] auth fallback to V1 path=/api/auth/verify-otp code=SERVICE_STARTING");
+  assert.match(logs[0], /^\[worker\] auth fallback path=\/api\/auth\/verify-otp code=SERVICE_STARTING attempts=\d+ waitedMs=\d+$/);
   assert.ok(!logs[0].includes("keep-out"));
   assert.ok(!logs[0].includes("user@example.com"));
   assert.ok(!logs[0].includes("123456"));
@@ -286,10 +286,15 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
 
   // Fallback where V1 itself returns a marked 503: after Worker exit strip, client gets auth-pool header without not-dispatched
   const req = new Request("https://api.accountgo.dev/api/auth/google/start", { method: "GET" });
+  let nowMs = 0;
   const fallbackRes = stripInternalResponseHeaders(
     await routePublicAuthRequest({
       request: req,
       url: new URL(req.url),
+      now: () => nowMs,
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
       getV2Stub: () => ({
         async fetch() {
           return serviceUnavailable("SERVICE_STARTING", "V2 starting", 5, { notDispatched: true });
@@ -310,8 +315,12 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
   // Worker outer fetch wraps handleWorkerFetch with stripInternalResponseHeaders so every route strips it in one place
   const workerSource = fs.readFileSync(path.join(__dirname, "..", "worker.ts"), "utf8");
   assert.ok(
-    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(request, env, ctx));"),
+    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(cleaned, env, ctx));"),
     "expected worker.ts fetch() to strip internal headers at its single exit point"
+  );
+  assert.ok(
+    workerSource.includes("stripReadyBudgetHeader(headers);"),
+    "expected worker.ts fetch() to ignore a client-supplied ready budget header"
   );
 });
 
