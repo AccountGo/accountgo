@@ -337,16 +337,4 @@ test("not-dispatched header is set only on pre-dispatch 503 helpers and never on
 
   const maybeReachedRes = unavailableResponse(new ContainerUnavailableError("connection reset", "maybe-reached"));
   assert.equal(isNotDispatchedUnavailable(maybeReachedRes), false);
-
-  // Verify V2 DO marks all pre-dispatch 503 paths (in fetch() before proxy fetchFromContainer) and no post-dispatch catch-all path.
-  const v2Source = fs.readFileSync(path.join(__dirname, "..", "worker-container-v2.ts"), "utf8");
-  const fetchStart = v2Source.indexOf("async fetch(request: Request)");
-  const dispatchIdx = v2Source.lastIndexOf("fetchFromContainer(");
-  assert.ok(fetchStart > 0 && dispatchIdx > fetchStart, "expected proxy fetchFromContainer call in worker-container-v2.ts fetch()");
-  const preDispatchSection = v2Source.slice(fetchStart, dispatchIdx);
-  const postDispatchSection = v2Source.slice(dispatchIdx);
-
-  const preMatches = preDispatchSection.match(/notDispatched:\s*true/g) ?? [];
-  assert.equal(preMatches.length, 3, "expected 3 pre-dispatch notDispatched: true markers (portsReady, BuildMismatch, ensureInitialized)");
-  assert.equal(/notDispatched:\s*true/.test(postDispatchSection), false, "post-dispatch catch-all must not set notDispatched: true");
 });

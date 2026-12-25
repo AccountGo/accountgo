@@ -19,12 +19,10 @@ import {
   buildContainerEnvVars,
   errorText,
   isStartupTransient,
-  isTransientContainerError,
   requirePersistentDatabase,
   resolveInternalSyncKey,
   serviceUnavailable,
   sleep,
-  startupCode,
   stripInternalResponseHeaders,
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
@@ -33,17 +31,17 @@ import {
   PayloadTooLargeError,
   RestoreState,
   bufferRequest,
+  containerFailureResponse,
   fetchFromContainer,
   isDocumentCaptureUploadRoute,
   isDocumentCaptureWarmupRequest,
   maxRequestBodyBytesForRoute,
-  payloadTooLargeResponse,
   readTurnstileAuthBody,
   toRequest,
   turnstileActionForRoute,
-  unavailableResponse,
   watchContainerExit,
   type ContainerHost,
+  type RequestReach,
 } from "./container-proxy";
 import { constantTimeEqual } from "./constant-time";
 import { routePublicAuthRequest } from "./auth-pool-fallback";
@@ -332,11 +330,7 @@ export class AccountGoApiContainer extends Container<Env> {
       } catch (err) {
         console.error("[worker] Container startup timed out or failed:", err);
         return finish(
-          serviceUnavailable(
-            startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp }),
-            "Service is starting up, please retry in a few seconds",
-            5
-          )
+          containerFailureResponse(err, false, this.env.CF_VERSION_METADATA?.timestamp)
         );
       }
     }
@@ -347,27 +341,21 @@ export class AccountGoApiContainer extends Container<Env> {
         await this.ensureInitialized(readyTiming);
       } catch (prepErr: unknown) {
         if (prepErr instanceof BuildMismatchError) {
-          return finish(serviceUnavailable("SERVICE_UPDATING", prepErr.message, 5));
+          return finish(
+            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
+          );
         }
 
         if (prepErr instanceof ContainerConfigError) {
           console.error(`[worker] ${prepErr.message}`);
           return finish(
-            serviceUnavailable(
-              "SERVICE_MISCONFIGURED",
-              "Service is not configured, please try again later",
-              60
-            )
+            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
           );
         }
 
         console.error("[worker] Container initialization failed:", prepErr);
         return finish(
-          serviceUnavailable(
-            startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp }),
-            "Service is starting up, please retry in a few seconds",
-            5
-          )
+          containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
         );
       }
     }
@@ -381,6 +369,7 @@ export class AccountGoApiContainer extends Container<Env> {
     const httpUrl = request.url.replace(/^https:/i, "http:");
     const maxBytes = maxRequestBodyBytesForRoute(url.pathname, request.method);
 
+    const reach: RequestReach = { mayHaveReached: false };
     try {
       // Buffered so a retry resends the same bytes.
       const buffered = await bufferRequest(httpUrl, request, cleanHeaders, { maxBytes });
@@ -390,6 +379,7 @@ export class AccountGoApiContainer extends Container<Env> {
         method: request.method,
         requireRestored: true,
         readyTiming,
+        reach,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,
@@ -406,26 +396,15 @@ export class AccountGoApiContainer extends Container<Env> {
       console.error(
         `[worker] Proxy failed method=${request.method} path=${scrubbedRoute}: ${errorText(err)}`
       );
-      if (err instanceof PayloadTooLargeError) {
-        return finish(payloadTooLargeResponse(err));
+      if (
+        !(err instanceof PayloadTooLargeError) &&
+        !(err instanceof ContainerUnavailableError) &&
+        !(err instanceof BuildMismatchError)
+      ) {
+        this.invalidate("proxy failed");
       }
-      if (err instanceof ContainerUnavailableError) {
-        return finish(unavailableResponse(err, this.env.CF_VERSION_METADATA?.timestamp));
-      }
-      if (err instanceof BuildMismatchError) {
-        return finish(serviceUnavailable("SERVICE_UPDATING", err.message, 5));
-      }
-      this.invalidate("proxy failed");
       return finish(
-        serviceUnavailable(
-          isTransientContainerError(err)
-            ? startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp })
-            : "SERVICE_INTERRUPTED",
-          isTransientContainerError(err)
-            ? "Service is starting up, please retry in a few seconds"
-            : "Upstream container error, please retry",
-          5
-        )
+        containerFailureResponse(err, reach.mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp)
       );
     }
   }

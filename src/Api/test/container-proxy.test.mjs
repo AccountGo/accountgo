@@ -2,16 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LIBRARY_FAILURE_PREFIXES,
+  BuildMismatchError,
+  NOT_DISPATCHED_HEADER,
   StartupInterruptedError,
   failureReach,
+  isNotDispatchedUnavailable,
   isStartupTransient,
   libraryFailureText,
 } from "../container-errors.ts";
+import { ContainerConfigError } from "../container-env.ts";
 import {
   ContainerUnavailableError,
   PayloadTooLargeError,
   RestoreState,
   bufferRequest,
+  containerFailureResponse,
   fetchFromContainer,
   isInvoiceLogoRoute,
   isDocumentCaptureUploadRoute,
@@ -700,4 +705,128 @@ test("payloadTooLargeResponse returns 413 application/problem+json", async () =>
   assert.equal(json.status, 413);
   assert.equal(json.title, "Payload Too Large");
   assert.match(json.detail, /100 bytes/);
+});
+
+async function readCode(res) {
+  const body = await res.json();
+  return body.code;
+}
+
+test("containerFailureResponse maps every failure row without reading a build-check reach", async () => {
+  const versionTimestamp = new Date().toISOString();
+
+  const tooLarge = containerFailureResponse(
+    new PayloadTooLargeError("too large", 64),
+    false,
+    versionTimestamp
+  );
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get(NOT_DISPATCHED_HEADER), null);
+
+  const reached = containerFailureResponse(new Error("socket hang up"), true, versionTimestamp);
+  assert.equal(reached.status, 503);
+  assert.equal(await readCode(reached), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(reached), false);
+
+  const reachedMismatch = containerFailureResponse(
+    new BuildMismatchError("mismatch"),
+    true,
+    versionTimestamp
+  );
+  assert.equal(await readCode(reachedMismatch), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(reachedMismatch), false);
+
+  const misconfigured = containerFailureResponse(
+    new ContainerConfigError("DatabaseProvider must be Postgres"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(misconfigured.status, 503);
+  assert.equal(await readCode(misconfigured), "SERVICE_MISCONFIGURED");
+  assert.equal(misconfigured.headers.get("Retry-After"), "60");
+  assert.equal(isNotDispatchedUnavailable(misconfigured), false);
+
+  const mismatch = containerFailureResponse(
+    new BuildMismatchError("Container build version mismatch, reloading..."),
+    false,
+    versionTimestamp
+  );
+  assert.equal(await readCode(mismatch), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(mismatch), true);
+
+  const startup = containerFailureResponse(
+    new Error("Build check failed with status 500"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(startup.status, 503);
+  assert.equal(await readCode(startup), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(startup), true);
+
+  const interrupted = containerFailureResponse(new StartupInterruptedError(), false, versionTimestamp);
+  assert.equal(isNotDispatchedUnavailable(interrupted), true);
+
+  // A maybe-reached build-check error describes the check, not the user request.
+  const buildCheckMaybe = containerFailureResponse(
+    new ContainerUnavailableError("connection reset", "maybe-reached"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(await readCode(buildCheckMaybe), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(buildCheckMaybe), true);
+});
+
+test("build-check and readiness failures never dispatch the user request", async () => {
+  const cases = [
+    new BuildMismatchError("mismatch"),
+    new StartupInterruptedError(),
+    new Error("Build check failed with status 500"),
+    new ContainerUnavailableError("connection reset", "maybe-reached"),
+  ];
+  for (const failure of cases) {
+    const host = makeHost([], { running: true, restored: false });
+    host.ensureRestored = async () => {
+      host.events.push("restore");
+      throw failure;
+    };
+    const reach = { mayHaveReached: false };
+    await assert.rejects(() => run(host, post(), { reach }), (err) => err === failure);
+    assert.equal(host.sent.length, 0, String(failure));
+    assert.equal(reach.mayHaveReached, false, String(failure));
+    const res = containerFailureResponse(failure, reach.mayHaveReached);
+    assert.equal(res.status, failure instanceof PayloadTooLargeError ? 413 : 503);
+  }
+
+  const readyHost = makeHost([], { running: false, restored: false });
+  readyHost.ensureReady = async () => {
+    readyHost.events.push("ready");
+    throw new Error("container failed to become ready");
+  };
+  const readyReach = { mayHaveReached: false };
+  await assert.rejects(() => run(readyHost, post(), { reach: readyReach }));
+  assert.equal(readyHost.sent.length, 0);
+  assert.equal(readyReach.mayHaveReached, false);
+});
+
+test("a GET whose first attempt may have reached the app stays reached if a later readiness check fails", async () => {
+  const host = makeHost([library500("Container suddenly disconnected, try again")]);
+  const originalReady = host.ensureReady.bind(host);
+  host.ensureReady = async () => {
+    if (host.sent.length > 0) {
+      host.events.push("ready");
+      throw new Error("The container is not running");
+    }
+    await originalReady();
+  };
+  const reach = { mayHaveReached: false };
+  const err = await run(host, get(), { reach }).then(
+    () => assert.fail("expected ContainerUnavailableError"),
+    (e) => e
+  );
+  assert.ok(err instanceof ContainerUnavailableError);
+  assert.equal(host.sent.length, 1);
+  assert.equal(reach.mayHaveReached, true);
+  const res = containerFailureResponse(err, reach.mayHaveReached);
+  assert.equal(await readCode(res), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(res), false);
 });

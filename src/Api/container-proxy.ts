@@ -17,6 +17,7 @@
  *   readiness + the check first when either is false.
  */
 import {
+  BuildMismatchError,
   errorText,
   failureReach,
   isTransientContainerError,
@@ -25,6 +26,7 @@ import {
   startupCode,
   type FailureReach,
 } from "./container-errors.ts";
+import { ContainerConfigError } from "./container-env.ts";
 import { shouldEnsurePortsReadyOnAttempt, type ReadyTiming } from "./ports-ready.ts";
 
 export class RestoreState {
@@ -140,6 +142,46 @@ export function unavailableResponse(
       : "The service restarted while handling this request, please retry",
     5,
     { notDispatched: notReached }
+  );
+}
+
+export type RequestReach = { mayHaveReached: boolean };
+
+/**
+ * Maps a writer failure to the client response.
+ * `mayHaveReached` is about the user's request, not a build-check GET: a maybe-reached
+ * build check must still be treated as not having reached the app.
+ */
+export function containerFailureResponse(
+  err: unknown,
+  mayHaveReached: boolean,
+  versionTimestamp?: string
+): Response {
+  if (err instanceof PayloadTooLargeError) {
+    return payloadTooLargeResponse(err);
+  }
+  if (mayHaveReached) {
+    return serviceUnavailable(
+      "SERVICE_INTERRUPTED",
+      "The service restarted while handling this request, please retry",
+      5
+    );
+  }
+  if (err instanceof ContainerConfigError) {
+    return serviceUnavailable(
+      "SERVICE_MISCONFIGURED",
+      "Service is not configured, please try again later",
+      60
+    );
+  }
+  if (err instanceof BuildMismatchError) {
+    return serviceUnavailable("SERVICE_UPDATING", err.message, 5, { notDispatched: true });
+  }
+  return serviceUnavailable(
+    startupCode({ versionTimestamp }),
+    "Service is starting up, please retry in a few seconds",
+    5,
+    { notDispatched: true }
   );
 }
 
@@ -416,6 +458,8 @@ export type FetchFromContainerOptions = {
   /** Resend after a failure that may have reached the app. Defaults to GET/HEAD only. */
   replayable?: boolean;
   readyTiming?: ReadyTiming;
+  /** Sticky across attempts: true once the user's request may have reached the app. */
+  reach?: RequestReach;
   attempts: number;
   baseDelayMs: number;
   sleep: (ms: number) => Promise<void>;
@@ -433,6 +477,9 @@ export async function fetchFromContainer(
 ): Promise<Response> {
   const method = opts.method.toUpperCase();
   const replayable = opts.replayable ?? (method === "GET" || method === "HEAD");
+  const markReached = () => {
+    if (opts.reach) opts.reach.mayHaveReached = true;
+  };
 
   for (let attempt = 1; ; attempt++) {
     let failure: unknown;
@@ -461,25 +508,35 @@ export async function fetchFromContainer(
       try {
         const res = await host.dispatch(build());
         const libraryFailure = await libraryFailureText(res);
-        if (libraryFailure === null) return res;
+        if (libraryFailure === null) {
+          markReached();
+          return res;
+        }
         failure = libraryFailure;
+        // Library 500s are not app responses. Only a maybe-reached proxy failure counts.
+        if (failureReach(libraryFailure) === "maybe-reached") markReached();
       } catch (err) {
-        if (!isTransientContainerError(err)) throw err;
+        if (!isTransientContainerError(err)) {
+          markReached();
+          throw err;
+        }
         failure = err;
+        if (failureReach(err) === "maybe-reached") markReached();
       }
     }
 
     // Only a container that is gone loses its check; real exits and new starts invalidate on their own.
     if (!host.isRunning()) host.invalidate(`${opts.label} failed: container is not running`);
-    const reach: FailureReach = dispatched ? failureReach(failure) : "not-reached";
-    const retry = attempt < opts.attempts && (replayable || reach === "not-reached");
+    const attemptReach: FailureReach = dispatched ? failureReach(failure) : "not-reached";
+    const stickyReach: FailureReach = opts.reach?.mayHaveReached ? "maybe-reached" : attemptReach;
+    const retry = attempt < opts.attempts && (replayable || stickyReach === "not-reached");
     host.log(
-      `${opts.label} attempt ${attempt}/${opts.attempts} failed transient=true reach=${reach}${
+      `${opts.label} attempt ${attempt}/${opts.attempts} failed transient=true reach=${stickyReach}${
         retry ? "" : " giving up"
       }: ${errorText(failure).slice(0, 300)}`
     );
     if (!retry) {
-      throw new ContainerUnavailableError(errorText(failure), reach);
+      throw new ContainerUnavailableError(errorText(failure), stickyReach);
     }
     await opts.sleep(opts.baseDelayMs * attempt);
   }
