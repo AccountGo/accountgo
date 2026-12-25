@@ -158,23 +158,20 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
       if (remaining <= 0) break;
       const budgetMs = Math.max(1, Math.min(AUTH_POOL_ATTEMPT_BUDGET_MS, remaining));
       let res: Response;
-      if (pool === "v2") {
-        const v2Stub = getV2Stub();
-        try {
-          res = await v2Stub.fetch(poolRequest(request, body, pool, budgetMs));
-        } catch (err) {
-          // A thrown stub.fetch() does not prove the DO never dispatched. Do not replay.
-          logWarn(
-            `[worker] auth V2 stub error path=${scrubPathForLog(url.pathname)}: ${errorText(err)}`
-          );
-          return serviceUnavailable(
-            "SERVICE_INTERRUPTED",
-            "Upstream authentication error, please retry",
-            5
-          );
-        }
-      } else {
-        res = await getV1Stub().fetch(poolRequest(request, body, pool, budgetMs));
+      try {
+        const stub = pool === "v2" ? getV2Stub() : getV1Stub();
+        res = await stub.fetch(poolRequest(request, body, pool, budgetMs));
+      } catch (err) {
+        // Getting or calling a stub can throw after the request may already be running.
+        // Do not replay on the other pool.
+        logWarn(
+          `[worker] auth ${pool === "v2" ? "V2" : "V1"} stub error path=${scrubPathForLog(url.pathname)}: ${errorText(err)}`
+        );
+        return serviceUnavailable(
+          "SERVICE_INTERRUPTED",
+          "Upstream authentication error, please retry",
+          5
+        );
       }
       attempts++;
       if (pool === "v1") usedV1 = true;

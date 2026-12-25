@@ -182,6 +182,68 @@ test("V2 stub.fetch throwing returns 503 SERVICE_INTERRUPTED without replaying o
   assert.ok(logs[0].includes("path=/api/auth/mfa/webauthn/assertion/complete"));
 });
 
+async function assertStubThrow(opts) {
+  const logs = [];
+  const req = new Request("https://api.accountgo.dev/api/auth/verify-otp?secret=keep-out", {
+    method: "POST",
+    body: JSON.stringify({ email: "user@example.com", code: "123456" }),
+  });
+  let v1Calls = 0;
+  let v2Calls = 0;
+  const res = await routePublicAuthRequest({
+    request: req,
+    url: new URL(req.url),
+    getV2Stub: () => {
+      if (opts.v2GetterThrows) throw new Error("V2 stub unavailable");
+      return {
+        async fetch() {
+          v2Calls++;
+          if (opts.v2FetchThrows) throw new Error("V2 Durable Object reset");
+          return serviceUnavailable("SERVICE_STARTING", "starting", 5, { notDispatched: true });
+        },
+      };
+    },
+    getV1Stub: () => {
+      if (opts.v1GetterThrows) throw new Error("V1 stub unavailable");
+      return {
+        async fetch() {
+          v1Calls++;
+          if (opts.v1FetchThrows) throw new Error("V1 Durable Object reset");
+          return new Response("should not succeed", { status: 200 });
+        },
+      };
+    },
+    logWarn: (m) => logs.push(m),
+  });
+  assert.equal(res.status, 503);
+  assert.equal(isNotDispatchedUnavailable(res), false);
+  const payload = await res.json();
+  assert.equal(payload.code, "SERVICE_INTERRUPTED");
+  assert.equal(res.headers.get("Retry-After"), "5");
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes("path=/api/auth/verify-otp"));
+  assert.equal(logs[0].includes("keep-out"), false);
+  assert.equal(logs[0].includes("user@example.com"), false);
+  assert.equal(logs[0].includes("123456"), false);
+  return { v1Calls, v2Calls };
+}
+
+test("V1 stub.fetch throwing returns unmarked SERVICE_INTERRUPTED and does not replay", async () => {
+  const calls = await assertStubThrow({ v1FetchThrows: true });
+  assert.equal(calls.v2Calls, 1);
+  assert.equal(calls.v1Calls, 1);
+});
+
+test("a stub getter throwing returns unmarked SERVICE_INTERRUPTED and does not call the other pool again", async () => {
+  const v2Getter = await assertStubThrow({ v2GetterThrows: true });
+  assert.equal(v2Getter.v2Calls, 0);
+  assert.equal(v2Getter.v1Calls, 0);
+
+  const v1Getter = await assertStubThrow({ v1GetterThrows: true });
+  assert.equal(v1Getter.v2Calls, 1);
+  assert.equal(v1Getter.v1Calls, 0);
+});
+
 test("body over the 64 KiB cap returns 413 and calls neither pool (Content-Length and chunked)", async () => {
   const oversized = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES + 1);
 
