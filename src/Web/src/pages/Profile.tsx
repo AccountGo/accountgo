@@ -63,6 +63,7 @@ export const Profile: React.FC = () => {
   const [mfaMethods, setMfaMethods] = useState<MfaMethodsResponse | null>(null);
   const [isLoadingMfa, setIsLoadingMfa] = useState(false);
   const [mfaEnrollOpen, setMfaEnrollOpen] = useState(false);
+  const [mfaEnrollAttempt, setMfaEnrollAttempt] = useState(0);
   const [mfaSuccess, setMfaSuccess] = useState<string | null>(null);
   const [mfaError, setMfaError] = useState<string | null>(null);
 
@@ -245,12 +246,26 @@ export const Profile: React.FC = () => {
     }
   };
 
-  const handleRegisterPasskey = async () => {
+  const requestStepUpThen = (action: () => Promise<void>) => {
+    setPendingStepUpAction(() => action);
+    setStepUpCode('');
+    setStepUpError(null);
+    setStepUpDialogOpen(true);
+  };
+
+  const readStepUpRequired = async (res: Response) => {
+    if (res.status !== 403) return false;
+    const err = await res.clone().json().catch(() => null);
+    return err?.code === 'mfa_step_up_required';
+  };
+
+  const handleRegisterPasskey = async (nicknameOverride?: string) => {
     if (!isWebAuthnSupported()) {
       setPasskeyError('WebAuthn / Passkeys are not supported by this browser.');
       return;
     }
-    const nickname = window.prompt('Enter a nickname for this passkey (e.g., MacBook Touch ID, YubiKey):') || 'Passkey';
+    const nickname = nicknameOverride
+      ?? (window.prompt('Enter a nickname for this passkey (e.g., MacBook Touch ID, YubiKey):') || 'Passkey');
     setIsRegisteringPasskey(true);
     setPasskeyError(null);
     try {
@@ -258,6 +273,10 @@ export const Profile: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
+      if (await readStepUpRequired(beginRes)) {
+        requestStepUpThen(() => handleRegisterPasskey(nickname));
+        return;
+      }
       if (!beginRes.ok) {
         const err = await beginRes.json().catch(() => null);
         throw new Error(err?.detail || 'Failed to begin passkey registration.');
@@ -274,6 +293,10 @@ export const Profile: React.FC = () => {
         }),
       });
 
+      if (await readStepUpRequired(completeRes)) {
+        requestStepUpThen(() => handleRegisterPasskey(nickname));
+        return;
+      }
       if (!completeRes.ok) {
         const err = await completeRes.json().catch(() => null);
         const validation = err?.errors
@@ -1097,7 +1120,7 @@ export const Profile: React.FC = () => {
 
               <button
                 type="button"
-                onClick={handleRegisterPasskey}
+                onClick={() => handleRegisterPasskey()}
                 disabled={isRegisteringPasskey}
                 className="h-9 px-3.5 rounded-xl bg-[var(--brand-primary)] hover:brightness-110 text-white text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
               >
@@ -1754,8 +1777,16 @@ export const Profile: React.FC = () => {
       {/* MFA Enrollment Modal Dialog — portaled so overlay covers sidebar */}
       <ModalShell open={mfaEnrollOpen} onClose={() => setMfaEnrollOpen(false)} maxWidthClassName="max-w-lg">
         <MfaEnrollWizard
+          key={mfaEnrollAttempt}
           authFetch={authFetch}
           allowedMethods={['totp']}
+          onStepUpRequired={() => {
+            setMfaEnrollOpen(false);
+            requestStepUpThen(async () => {
+              setMfaEnrollAttempt((attempt) => attempt + 1);
+              setMfaEnrollOpen(true);
+            });
+          }}
           onComplete={() => {
             setMfaEnrollOpen(false);
             loadMfaMethods();
