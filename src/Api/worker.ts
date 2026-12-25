@@ -38,6 +38,7 @@ import {
   isDocumentCaptureWarmupRequest,
   maxRequestBodyBytesForRoute,
   payloadTooLargeResponse,
+  readTurnstileAuthBody,
   toRequest,
   turnstileActionForRoute,
   unavailableResponse,
@@ -531,7 +532,9 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
     let token: string | null = request.headers.get("cf-turnstile-response");
 
     try {
-      bodyText = await request.text();
+      const read = await readTurnstileAuthBody(request);
+      if (!read.ok) return read.response;
+      bodyText = read.bodyText;
       if (bodyText) {
         const parsed = JSON.parse(bodyText);
         if (parsed && typeof parsed["cf-turnstile-response"] === "string") {

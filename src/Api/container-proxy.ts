@@ -157,6 +157,9 @@ export function payloadTooLargeResponse(err: PayloadTooLargeError): Response {
   );
 }
 
+/** Shared cap for every canonical `/api/auth` body except GET and HEAD. */
+export const MAX_AUTH_REQUEST_BODY_BYTES = 64 * 1024;
+
 export const MAX_LOGO_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_LOGO_REQUEST_BYTES = 2 * 1024 * 1024 + 64 * 1024; // 2 MiB file + 64 KiB multipart overhead
 export const MAX_DOCUMENT_CAPTURE_FILE_BYTES = 8 * 1024 * 1024;
@@ -247,9 +250,19 @@ export function turnstileActionForRoute(pathname: string, method = "POST"): stri
   return TURNSTILE_AUTH_ACTIONS[raw] ?? TURNSTILE_AUTH_ACTIONS[canonical];
 }
 
+export function isAuthApiPath(pathname: string): boolean {
+  const segments = canonicalSegments(pathname);
+  return segments[0] === "api" && segments[1] === "auth";
+}
+
 export function maxRequestBodyBytesForRoute(pathname: string, method?: string): number | undefined {
+  const m = method?.toUpperCase();
+  // Auth DELETE and OPTIONS can carry a body, so this check runs before the method early-exit.
+  if (isAuthApiPath(pathname)) {
+    if (m === "GET" || m === "HEAD") return undefined;
+    return MAX_AUTH_REQUEST_BODY_BYTES;
+  }
   if (method) {
-    const m = method.toUpperCase();
     if (m === "GET" || m === "HEAD" || m === "DELETE" || m === "OPTIONS") {
       return undefined;
     }
@@ -257,7 +270,6 @@ export function maxRequestBodyBytesForRoute(pathname: string, method?: string): 
   if (isInvoiceLogoRoute(pathname)) {
     return MAX_LOGO_REQUEST_BYTES;
   }
-  const m = method?.toUpperCase();
   const segments = canonicalSegments(pathname);
   if (m === "POST" && isDocumentCaptureUploadRoute(pathname)) {
     return MAX_DOCUMENT_CAPTURE_REQUEST_BYTES;
@@ -358,6 +370,33 @@ export async function bufferRequest(
 
   const body = await request.arrayBuffer();
   return { url, method, headers, body };
+}
+
+export type TurnstileBodyRead =
+  | { ok: true; bodyText: string }
+  | { ok: false; response: Response };
+
+/**
+ * Reads a Turnstile-gated auth body with the shared auth cap.
+ * Oversized bodies return 413. Other read errors propagate so the caller can keep
+ * today's fallback-to-header behaviour.
+ */
+export async function readTurnstileAuthBody(
+  request: Request,
+  maxBytes = MAX_AUTH_REQUEST_BODY_BYTES
+): Promise<TurnstileBodyRead> {
+  try {
+    const buffered = await bufferRequest(request.url, request, new Headers(request.headers), {
+      maxBytes,
+    });
+    const bodyText = buffered.body ? new TextDecoder().decode(buffered.body) : "";
+    return { ok: true, bodyText };
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return { ok: false, response: payloadTooLargeResponse(err) };
+    }
+    throw err;
+  }
 }
 
 export function toRequest(buffered: BufferedRequest): Request {

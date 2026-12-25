@@ -182,88 +182,90 @@ test("V2 stub.fetch throwing returns 503 SERVICE_INTERRUPTED without replaying o
   assert.ok(logs[0].includes("path=/api/auth/mfa/webauthn/assertion/complete"));
 });
 
-test("body over the 64 KiB cap skips fallback (both Content-Length and chunked)", async () => {
+test("body over the 64 KiB cap returns 413 and calls neither pool (Content-Length and chunked)", async () => {
   const oversized = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES + 1);
 
-  // Case 1: declared Content-Length over cap
-  {
+  async function assertRejected(req) {
     let v1Called = 0;
-    let v2BodyLen = 0;
-    const req = new Request("https://api.accountgo.dev/api/auth/verify-otp", {
+    let v2Called = 0;
+    const res = await routePublicAuthRequest({
+      request: req,
+      url: new URL(req.url),
+      getV2Stub: () => ({
+        async fetch() {
+          v2Called++;
+          return new Response("v2", { status: 200 });
+        },
+      }),
+      getV1Stub: () => ({
+        async fetch() {
+          v1Called++;
+          return new Response("v1", { status: 200 });
+        },
+      }),
+      logWarn: () => {},
+    });
+    assert.equal(v2Called, 0);
+    assert.equal(v1Called, 0);
+    assert.equal(res.status, 413);
+  }
+
+  await assertRejected(
+    new Request("https://api.accountgo.dev/api/auth/verify-otp", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "content-length": String(oversized.length),
       },
       body: oversized,
-    });
+    })
+  );
 
-    const res = await routePublicAuthRequest({
-      request: req,
-      url: new URL(req.url),
-      getV2Stub: () => ({
-        async fetch(r) {
-          v2BodyLen = (await r.text()).length;
-          return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
-        },
-      }),
-      getV1Stub: () => ({
-        async fetch() {
-          v1Called++;
-          return new Response("v1", { status: 200 });
-        },
-      }),
-      logWarn: () => {},
-    });
-
-    assert.equal(v2BodyLen, oversized.length);
-    assert.equal(v1Called, 0);
-    assert.equal(res.status, 503);
-    assert.equal(stripInternalResponseHeaders(res).headers.get(NOT_DISPATCHED_HEADER), null);
-  }
-
-  // Case 2: streamed body without Content-Length over cap
-  {
-    let v1Called = 0;
-    let v2BodyLen = 0;
-    const chunkA = new Uint8Array(40 * 1024).fill(65);
-    const chunkB = new Uint8Array(30 * 1024).fill(66);
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(chunkA);
-        controller.enqueue(chunkB);
-        controller.close();
-      },
-    });
-    const req = new Request("https://api.accountgo.dev/api/auth/verify-otp", {
+  const chunkA = new Uint8Array(40 * 1024).fill(65);
+  const chunkB = new Uint8Array(30 * 1024).fill(66);
+  await assertRejected(
+    new Request("https://api.accountgo.dev/api/auth/verify-otp", {
       method: "POST",
-      body: stream,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(chunkA);
+          controller.enqueue(chunkB);
+          controller.close();
+        },
+      }),
       duplex: "half",
-    });
+    })
+  );
+});
 
-    const res = await routePublicAuthRequest({
-      request: req,
-      url: new URL(req.url),
-      getV2Stub: () => ({
-        async fetch(r) {
-          v2BodyLen = (await r.arrayBuffer()).byteLength;
-          return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
-        },
-      }),
-      getV1Stub: () => ({
-        async fetch() {
-          v1Called++;
-          return new Response("v1", { status: 200 });
-        },
-      }),
-      logWarn: () => {},
-    });
-
-    assert.equal(v2BodyLen, chunkA.byteLength + chunkB.byteLength);
-    assert.equal(v1Called, 0);
-    assert.equal(res.status, 503);
-    assert.equal(stripInternalResponseHeaders(res).headers.get(NOT_DISPATCHED_HEADER), null);
-  }
+test("auth body at exactly 64 KiB is accepted and can still fall back", async () => {
+  const body = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES);
+  let v2BodyLen = 0;
+  let v1BodyLen = 0;
+  const req = new Request("https://api.accountgo.dev/api/auth/refresh", {
+    method: "POST",
+    body,
+  });
+  const res = await routePublicAuthRequest({
+    request: req,
+    url: new URL(req.url),
+    getV2Stub: () => ({
+      async fetch(r) {
+        v2BodyLen = (await r.arrayBuffer()).byteLength;
+        return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
+      },
+    }),
+    getV1Stub: () => ({
+      async fetch(r) {
+        v1BodyLen = (await r.arrayBuffer()).byteLength;
+        return new Response("v1", { status: 200 });
+      },
+    }),
+    logWarn: () => {},
+  });
+  assert.equal(v2BodyLen, MAX_AUTH_FALLBACK_BODY_BYTES);
+  assert.equal(v1BodyLen, MAX_AUTH_FALLBACK_BODY_BYTES);
+  assert.equal(res.status, 200);
 });
 
 test("internal x-accountgo-not-dispatched header is stripped at Worker exit from V1 marked 503s and un-replayed V2 marked 503s", async () => {

@@ -7,14 +7,20 @@ import {
   isNotDispatchedUnavailable,
   serviceUnavailable,
 } from "./container-errors.ts";
+import {
+  MAX_AUTH_REQUEST_BODY_BYTES,
+  PayloadTooLargeError,
+  bufferRequest,
+  payloadTooLargeResponse,
+} from "./container-proxy.ts";
 import { scrubPathForLog } from "./server-timing.ts";
 
 /** Response header added when a pre-dispatch V2 503 fell back to V1. */
 export const AUTH_POOL_HEADER = "x-accountgo-auth-pool";
 export const AUTH_POOL_V1_FALLBACK = "v1-fallback";
 
-/** Maximum request body buffered for V2 → V1 auth fallback (64 KiB). Larger bodies skip fallback. */
-export const MAX_AUTH_FALLBACK_BODY_BYTES = 64 * 1024;
+/** Maximum request body buffered for public auth routing. Same cap as every `/api/auth` write. */
+export const MAX_AUTH_FALLBACK_BODY_BYTES = MAX_AUTH_REQUEST_BODY_BYTES;
 
 export interface FetchStub {
   fetch(request: Request): Promise<Response>;
@@ -29,69 +35,14 @@ export interface RoutePublicAuthOptions {
   logWarn?: (message: string) => void;
 }
 
-type PreparedBody =
-  | { canFallback: true; body: ArrayBuffer | null }
-  | { canFallback: false; body: BodyInit | null };
-
-async function prepareBodyForFallback(
+async function readAuthBody(
   request: Request,
   maxBytes: number
-): Promise<PreparedBody> {
-  const method = request.method.toUpperCase();
-  if (method === "GET" || method === "HEAD" || request.body === null) {
-    return { canFallback: true, body: null };
-  }
-
-  const contentLength = request.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsed = parseInt(contentLength, 10);
-    if (!Number.isNaN(parsed) && parsed > maxBytes) {
-      return { canFallback: false, body: request.body };
-    }
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value || value.byteLength === 0) continue;
-    chunks.push(value);
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
-      // Body exceeded the fallback cap without a declared Content-Length (chunked stream).
-      // Reconstruct a single-use stream for V2 without buffering the rest and skip fallback.
-      const passthrough = new ReadableStream<Uint8Array>({
-        start(controller) {
-          for (const chunk of chunks) {
-            controller.enqueue(chunk);
-          }
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) {
-            controller.close();
-            return;
-          }
-          if (next.value) controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      });
-      return { canFallback: false, body: passthrough };
-    }
-  }
-
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { canFallback: true, body: combined.buffer };
+): Promise<ArrayBuffer | null> {
+  const buffered = await bufferRequest(request.url, request, new Headers(request.headers), {
+    maxBytes,
+  });
+  return buffered.body;
 }
 
 async function readUnavailableCode(res: Response): Promise<string> {
@@ -119,8 +70,8 @@ function withFallbackHeader(res: Response): Response {
 
 /**
  * Routes a public pre-workspace auth request to the V2 paid pool when `auth_capacity` is enabled.
- * Replays once on V1 ONLY when V2 returns a 503 carrying `x-accountgo-not-dispatched: 1` and the
- * request body fit within the fallback cap.
+ * Replays once on V1 ONLY when V2 returns a 503 carrying `x-accountgo-not-dispatched: 1`.
+ * Bodies over the auth cap return 413 before either pool is called.
  */
 export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Promise<Response> {
   const {
@@ -132,20 +83,26 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
     logWarn = (msg) => console.warn(msg),
   } = opts;
 
+  let body: ArrayBuffer | null;
+  try {
+    body = await readAuthBody(request, maxFallbackBodyBytes);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return payloadTooLargeResponse(err);
+    }
+    throw err;
+  }
+
   const v2Stub = getV2Stub();
-  const prepared = await prepareBodyForFallback(request, maxFallbackBodyBytes);
   const v2Headers = new Headers(request.headers);
   v2Headers.set(CAPACITY_POOL_HEADER, "paid");
 
-  const v2Init: RequestInit & { duplex?: "half" } = {
+  const v2Init: RequestInit = {
     method: request.method,
     headers: v2Headers,
-    body: prepared.body,
+    body,
     redirect: "manual",
   };
-  if (prepared.body instanceof ReadableStream) {
-    v2Init.duplex = "half";
-  }
 
   let v2Res: Response;
   try {
@@ -165,7 +122,7 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
     );
   }
 
-  if (!prepared.canFallback || !isNotDispatchedUnavailable(v2Res)) {
+  if (!isNotDispatchedUnavailable(v2Res)) {
     return v2Res;
   }
 
@@ -177,7 +134,7 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
   const v1Request = new Request(request.url, {
     method: request.method,
     headers: v1Headers,
-    body: prepared.body,
+    body,
     redirect: "manual",
   });
 

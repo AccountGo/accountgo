@@ -28,7 +28,9 @@ import {
   MAX_ASSISTANT_RUN_STREAM_BODY_BYTES,
   MAX_DOCUMENT_LIBRARY_UPLOAD_BYTES,
   MAX_DOCUMENT_LIBRARY_ACTION_BYTES,
+  MAX_AUTH_REQUEST_BODY_BYTES,
   isDocumentLibraryUploadRoute,
+  readTurnstileAuthBody,
 } from "../container-proxy.ts";
 
 const ATTEMPTS = 4;
@@ -356,6 +358,124 @@ test("isInvoiceLogoRoute and maxRequestBodyBytesForRoute handle variants, percen
   assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "GET"), undefined);
   assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "DELETE"), undefined);
   assert.equal(maxRequestBodyBytesForRoute("/api/other", "PUT"), undefined);
+});
+
+test("canonical /api/auth paths limit every method except GET and HEAD, including DELETE and OPTIONS", () => {
+  assert.equal(MAX_AUTH_REQUEST_BODY_BYTES, 64 * 1024);
+  const limited = [
+    ["/api/auth/verify-otp", "POST"],
+    ["/api/auth/refresh", "PUT"],
+    ["/api/auth/oauth/revoke", "DELETE"],
+    ["/api/auth/google/start", "OPTIONS"],
+    ["/API/Auth/Send-Otp/", "post"],
+    ["/api//auth//signup", "PATCH"],
+    ["/api/auth/%76erify-otp", "POST"],
+    ["/api/auth/verify%2dotp", "DELETE"],
+    ["/api/%61uth/refresh", "OPTIONS"],
+  ];
+  for (const [path, method] of limited) {
+    assert.equal(
+      maxRequestBodyBytesForRoute(path, method),
+      MAX_AUTH_REQUEST_BODY_BYTES,
+      `${method} ${path}`
+    );
+  }
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/verify-otp", "GET"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/verify-otp", "HEAD"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/google/start", "get"), undefined);
+  // Non-auth DELETE and OPTIONS stay unlimited.
+  assert.equal(maxRequestBodyBytesForRoute("/api/documents/cap_abc", "DELETE"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/sales/invoices", "OPTIONS"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "DELETE"), undefined);
+});
+
+test("bufferRequest accepts an auth body at 64 KiB and rejects one byte over, with or without Content-Length", async () => {
+  const limit = MAX_AUTH_REQUEST_BODY_BYTES;
+  const exact = new Request("http://app.test/api/auth/refresh", {
+    method: "POST",
+    body: new Uint8Array(limit),
+  });
+  const buffered = await bufferRequest(exact.url, exact, new Headers(exact.headers), {
+    maxBytes: maxRequestBodyBytesForRoute("/api/auth/refresh", "POST"),
+  });
+  assert.equal(buffered.body?.byteLength, limit);
+
+  const declaredOver = new Request("http://app.test/api/auth/refresh", {
+    method: "POST",
+    headers: { "content-length": String(limit + 1) },
+    body: new Uint8Array(limit + 1),
+  });
+  await assert.rejects(
+    () =>
+      bufferRequest(declaredOver.url, declaredOver, new Headers(declaredOver.headers), {
+        maxBytes: maxRequestBodyBytesForRoute("/api/auth/refresh", "POST"),
+      }),
+    (error) => error instanceof PayloadTooLargeError && error.maxBytes === limit
+  );
+
+  const chunkedOver = new Request("http://app.test/API/Auth/Verify-Otp", {
+    method: "DELETE",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(limit));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+  await assert.rejects(
+    () =>
+      bufferRequest(chunkedOver.url, chunkedOver, new Headers(chunkedOver.headers), {
+        maxBytes: maxRequestBodyBytesForRoute("/api/auth/%76erify-otp", "DELETE"),
+      }),
+    (error) => error instanceof PayloadTooLargeError && error.maxBytes === limit
+  );
+});
+
+test("readTurnstileAuthBody accepts 64 KiB and rejects one byte over without needing the token check", async () => {
+  const limit = MAX_AUTH_REQUEST_BODY_BYTES;
+  const exactPayload = "x".repeat(limit);
+  const exact = new Request("https://api.accountgo.dev/api/auth/send-otp", {
+    method: "POST",
+    headers: { "content-length": String(limit) },
+    body: exactPayload,
+  });
+  const exactRead = await readTurnstileAuthBody(exact);
+  assert.equal(exactRead.ok, true);
+  assert.equal(exactRead.bodyText.length, limit);
+
+  const declaredOver = new Request("https://api.accountgo.dev/api/auth/signup", {
+    method: "POST",
+    headers: { "content-length": String(limit + 1) },
+    body: "y".repeat(limit + 1),
+  });
+  const declaredRead = await readTurnstileAuthBody(declaredOver);
+  assert.equal(declaredRead.ok, false);
+  assert.equal(declaredRead.response.status, 413);
+
+  const chunkedOver = new Request("https://api.accountgo.dev/api/auth/verify%2dotp", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(limit));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+  const chunkedRead = await readTurnstileAuthBody(chunkedOver);
+  assert.equal(chunkedRead.ok, false);
+  assert.equal(chunkedRead.response.status, 413);
+
+  const invalidJson = new Request("https://api.accountgo.dev/api/auth/send-otp", {
+    method: "POST",
+    body: "{not-json",
+  });
+  const invalidRead = await readTurnstileAuthBody(invalidJson);
+  assert.equal(invalidRead.ok, true);
+  assert.equal(invalidRead.bodyText, "{not-json");
 });
 
 test("document capture and assistant routes have canonical method-specific request bounds", () => {
