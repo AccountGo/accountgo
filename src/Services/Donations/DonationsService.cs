@@ -1,4 +1,3 @@
-using AutoMapper;
 using Core.Data;
 using Core.Domain;
 using Core.Domain.Donations;
@@ -15,7 +14,6 @@ namespace Services.Donations
 {
     public class DonationsService : BaseService, IDonationsService
     {
-        private readonly IMapper _mapper;
         private readonly ILogger<DonationsService> _logger;
         private readonly IRepository<DonationInvoiceHeader> _donationInvoiceRepo;
         private readonly IRepository<DonationInvoiceLine> _donationInvoiceLineRepo;
@@ -23,7 +21,6 @@ namespace Services.Donations
         private readonly IRepository<Account> _accountRepo;
 
         public DonationsService(
-            IMapper mapper,
             ILogger<DonationsService> logger,
             IRepository<DonationInvoiceHeader> donationInvoiceRepo,
             IRepository<DonationInvoiceLine> donationInvoiceLineRepo,
@@ -35,7 +32,6 @@ namespace Services.Donations
             IRepository<Account> accountRepo)
             : base(sequenceNumberRepo, generalLedgerSettingRepo, paymentTermRepo, bankRepo)
         {
-            _mapper = mapper;
             _logger = logger;
             _donationInvoiceRepo = donationInvoiceRepo;
             _donationInvoiceLineRepo = donationInvoiceLineRepo;

@@ -29,8 +29,6 @@ namespace Services.Administration
         ICollection<ItemTaxGroup> GetItemTaxGroups(bool includeInActive);
         ICollection<TaxGroup> GetTaxGroups(bool includeInActive);
         void AddNewTax(Tax tax);
-        TaxGroup AddNewTaxGroup(Dto.TaxSystem.TaxGroup taxGroupDto);
-        ItemTaxGroup AddNewItemTaxGroup(Dto.TaxSystem.ItemTaxGroup itemTaxGroupDto);
         Task<Result<Dto.TaxSystem.TaxGroup>> DeleteTaxGroupAsync(int id);
         Task<Result<Dto.TaxSystem.ItemTaxGroup>> DeleteItemTaxGroupAsync(int id);
         void InitializeCompany();

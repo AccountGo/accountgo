@@ -7,7 +7,6 @@
 // </copyright>
 //-----------------------------------------------------------------------
 
-using AutoMapper;
 using Core.Data;
 using Core.Domain;
 using Core.Domain.Auditing;
@@ -44,7 +43,6 @@ namespace Services.Administration
         private readonly IRepository<SalesInvoiceLine> _salesInvoiceLineRepo;
         private readonly IRepository<PurchaseInvoiceLine> _purchaseInvoiceLineRepo;
         private readonly ISecurityRepository _securityRepository;
-        private readonly IMapper _mapper;
         private readonly Core.Tenancy.ITenantContext? _tenantContext;
         private readonly Core.Entitlements.IEntitlementService? _entitlements;
         private readonly IPlanCatalog _plans;
@@ -62,7 +60,6 @@ namespace Services.Administration
             IRepository<SalesInvoiceLine> salesInvoiceLineRepo,
             IRepository<PurchaseInvoiceLine> purchaseInvoiceLineRepo,
             ISecurityRepository securityRepository,
-            IMapper mapper,
             IPlanCatalog plans,
             IRepository<Company>? company = null,
             Core.Tenancy.ITenantContext? tenantContext = null,
@@ -87,7 +84,6 @@ namespace Services.Administration
             _salesInvoiceLineRepo = salesInvoiceLineRepo;
             _purchaseInvoiceLineRepo = purchaseInvoiceLineRepo;
             _securityRepository = securityRepository;
-            _mapper = mapper;
             _tenantContext = tenantContext;
         }
 
@@ -101,30 +97,6 @@ namespace Services.Administration
         public void AddNewTax(Tax tax)
         {
             _taxRepo.Insert(tax);
-        }
-
-        public TaxGroup AddNewTaxGroup(Dto.TaxSystem.TaxGroup taxGroupDto)
-        {
-            var taxGroupEntity = _taxGroupRepo.GetById(taxGroupDto.Id);
-            if (taxGroupEntity is null)
-            {
-                taxGroupEntity = _mapper.Map<Core.Domain.TaxSystem.TaxGroup>(taxGroupDto);
-                _taxGroupRepo.Insert(taxGroupEntity);
-            }
-
-            return taxGroupEntity;
-        }
-
-        public ItemTaxGroup AddNewItemTaxGroup(Dto.TaxSystem.ItemTaxGroup itemTaxGroupDto)
-        {
-            var itemTaxGroupEntity = _itemTaxGroupRepo.GetById(itemTaxGroupDto.Id);
-            if (itemTaxGroupEntity is null)
-            {
-                itemTaxGroupEntity = _mapper.Map<Core.Domain.TaxSystem.ItemTaxGroup>(itemTaxGroupDto);
-                _itemTaxGroupRepo.Insert(itemTaxGroupEntity);
-            }
-
-            return itemTaxGroupEntity;
         }
 
         public async Task<Result<Dto.TaxSystem.TaxGroup>> DeleteTaxGroupAsync(int taxGroupId)

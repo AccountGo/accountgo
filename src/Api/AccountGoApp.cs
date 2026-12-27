@@ -138,9 +138,6 @@ public static class AccountGoApp
         // Invoice PDFs (QuestPDF Community licence: free for organisations under USD 1M annual revenue)
         QuestPDF.Settings.License = QuestPDF.Infrastructure.LicenseType.Community;
 
-        // Mapping
-        builder.Services.AddAutoMapper(typeof(Program));
-
         // authentication & authorization
         builder.Services.AddScoped<IAuthenticationService, AuthenticationService>();
 
