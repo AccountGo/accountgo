@@ -8,13 +8,10 @@ import {
   ReadyBudgetExceededError,
   SingleFlight,
   awaitWithinBudget,
-  createReadyDeadline,
   parseReadyBudgetMs,
-  pollPortUntilReady,
-  stripReadyBudgetHeader,
+  withoutReadyBudgetHeader,
 } from "../ready-budget.ts";
 import {
-  ContainerUnavailableError,
   fetchFromContainer,
   RestoreState,
 } from "../container-proxy.ts";
@@ -49,40 +46,36 @@ test("parseReadyBudgetMs ignores missing values and clamps untrusted ones", () =
   assert.equal(parseReadyBudgetMs("999999"), 90_000);
 });
 
-test("client-supplied ready budget header is stripped", () => {
-  const headers = new Headers({ [READY_BUDGET_HEADER]: "1", "x-keep": "yes" });
-  stripReadyBudgetHeader(headers);
-  assert.equal(headers.get(READY_BUDGET_HEADER), null);
-  assert.equal(headers.get("x-keep"), "yes");
+test("a client-supplied ready budget is dropped and other requests pass through untouched", () => {
+  const plain = new Request("https://api.accountgo.dev/api/auth/refresh");
+  assert.equal(withoutReadyBudgetHeader(plain), plain);
+
+  const spoofed = new Request(plain, { headers: { [READY_BUDGET_HEADER]: "1", "x-keep": "yes" } });
+  const cleaned = withoutReadyBudgetHeader(spoofed);
+  assert.equal(cleaned.headers.get(READY_BUDGET_HEADER), null);
+  assert.equal(cleaned.headers.get("x-keep"), "yes");
 });
 
 test("awaitWithinBudget expires without cancelling the shared work", async () => {
-  const clock = fakeClock();
-  const deadline = createReadyDeadline(40, clock.now, clock.now());
-  let finish;
-  const work = new Promise((resolve) => {
-    finish = resolve;
-  });
-  const pending = awaitWithinBudget(work, deadline, clock.sleep);
-  await clock.sleep(40);
-  await assert.rejects(() => pending, ReadyBudgetExceededError);
-  finish("ready");
+  const { promise: work, resolve } = Promise.withResolvers();
+  await assert.rejects(() => awaitWithinBudget(work, Date.now() + 10), ReadyBudgetExceededError);
+  resolve("ready");
   assert.equal(await work, "ready");
 });
 
 test("a late rejection after budget expiry is handled", async () => {
-  const clock = fakeClock();
-  const deadline = createReadyDeadline(10, clock.now, clock.now());
-  let rejectWork;
-  const work = new Promise((_, reject) => {
-    rejectWork = reject;
-  });
-  const pending = awaitWithinBudget(work, deadline, clock.sleep);
-  await clock.sleep(10);
-  await assert.rejects(() => pending, ReadyBudgetExceededError);
-  rejectWork(new Error("late start-up failure"));
-  await Promise.resolve();
-  await Promise.resolve();
+  const { promise: work, reject } = Promise.withResolvers();
+  await assert.rejects(() => awaitWithinBudget(work, Date.now() + 10), ReadyBudgetExceededError);
+  // An unhandled rejection here would fail this test file.
+  reject(new Error("late start-up failure"));
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("awaitWithinBudget returns finished work and leaves no timer behind", async (t) => {
+  t.mock.method(globalThis, "clearTimeout");
+  assert.equal(await awaitWithinBudget(Promise.resolve("ready"), Date.now() + 60_000), "ready");
+  assert.equal(globalThis.clearTimeout.mock.callCount(), 1);
+  assert.equal(await awaitWithinBudget(Promise.resolve("no budget"), undefined), "no budget");
 });
 
 test("SingleFlight shares one in-flight start and clears after settle", async () => {
@@ -107,28 +100,6 @@ test("SingleFlight shares one in-flight start and clears after settle", async ()
   });
   assert.equal(await c, "again");
   assert.equal(starts, 2);
-});
-
-test("pollPortUntilReady uses a wall-clock deadline even when probes hang", async () => {
-  const clock = fakeClock();
-  let probes = 0;
-  await assert.rejects(
-    () =>
-      pollPortUntilReady({
-        probe: () => {
-          probes++;
-          return new Promise(() => {});
-        },
-        deadlineAt: 120,
-        pollIntervalMs: 10,
-        probeTimeoutMs: 20,
-        now: clock.now,
-        sleep: clock.sleep,
-      }),
-    /port 8001 was not accepting connections/
-  );
-  assert.ok(clock.now() <= 120);
-  assert.ok(probes >= 1);
 });
 
 function makeBudgetHost({ readyGate, script }) {
@@ -161,60 +132,47 @@ function makeBudgetHost({ readyGate, script }) {
   return host;
 }
 
-test("budget expiry before dispatch means zero dispatches, even if start-up later completes", async () => {
-  const clock = fakeClock();
-  let finishReady;
-  const readyGate = new Promise((resolve) => {
-    finishReady = resolve;
-  });
-  const host = makeBudgetHost({
-    readyGate,
-    script: [new Response("late", { status: 200 })],
-  });
+const dispatchOptions = (method, readyDeadline, attempts) => ({
+  label: "proxy",
+  method,
+  requireRestored: true,
+  readyDeadline,
+  attempts,
+  baseDelayMs: 0,
+  sleep: async () => {},
+});
+
+test("budget expiry while waiting means zero dispatches, even if start-up later completes", async () => {
+  const { promise: readyGate, resolve } = Promise.withResolvers();
+  const host = makeBudgetHost({ readyGate, script: [new Response("late", { status: 200 })] });
   host.running = false;
-  const deadline = createReadyDeadline(30, clock.now, clock.now());
-  const pending = fetchFromContainer(host, () => new Request("http://app.test/api/auth/refresh", { method: "POST" }), {
-    label: "proxy",
-    method: "POST",
-    requireRestored: true,
-    readyDeadline: deadline,
-    awaitBudget: (work) => awaitWithinBudget(work, deadline, clock.sleep),
-    attempts: 1,
-    baseDelayMs: 0,
-    sleep: clock.sleep,
-  });
-  await assert.rejects(() => pending, ReadyBudgetExceededError);
-  assert.equal(host.sent.length, 0);
-  finishReady();
-  await readyGate;
+  await assert.rejects(
+    () =>
+      fetchFromContainer(
+        host,
+        () => new Request("http://app.test/api/auth/refresh", { method: "POST" }),
+        dispatchOptions("POST", Date.now() + 10, 4)
+      ),
+    ReadyBudgetExceededError
+  );
+  resolve();
+  await new Promise((done) => setImmediate(done));
   assert.equal(host.sent.length, 0);
 });
 
-test("no budget expiry once the request has been dispatched", async () => {
-  const clock = fakeClock();
+test("the budget stops applying once the request may have reached the app", async () => {
+  const slowReady = new Promise((resolve) => setTimeout(resolve, 20));
   const host = makeBudgetHost({
+    readyGate: slowReady,
     script: [
-      () => {
-        clock.advance(50);
-        return new Response("Container suddenly disconnected, try again", { status: 500 });
-      },
+      new Response("Container suddenly disconnected, try again", { status: 500 }),
       new Response('{"ok":true}', { status: 200 }),
     ],
   });
-  const deadline = createReadyDeadline(20, clock.now, clock.now());
   const res = await fetchFromContainer(
     host,
     () => new Request("http://app.test/api/organizations"),
-    {
-      label: "proxy",
-      method: "GET",
-      requireRestored: true,
-      readyDeadline: deadline,
-      awaitBudget: (work) => awaitWithinBudget(work, deadline, clock.sleep),
-      attempts: 2,
-      baseDelayMs: 0,
-      sleep: clock.sleep,
-    }
+    dispatchOptions("GET", Date.now() + 5, 2)
   );
   assert.equal(res.status, 200);
   assert.equal(host.sent.length, 2);

@@ -28,10 +28,7 @@ import {
 } from "./container-errors.ts";
 import { ContainerConfigError } from "./container-env.ts";
 import { shouldEnsurePortsReadyOnAttempt, type ReadyTiming } from "./ports-ready.ts";
-import {
-  ReadyBudgetExceededError,
-  type ReadyDeadline,
-} from "./ready-budget.ts";
+import { ReadyBudgetExceededError, awaitWithinBudget } from "./ready-budget.ts";
 
 export class RestoreState {
   private epoch = 0;
@@ -132,23 +129,6 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
-export function unavailableResponse(
-  err: ContainerUnavailableError,
-  versionTimestamp?: string
-): Response {
-  const notReached = err.reach === "not-reached";
-  return serviceUnavailable(
-    notReached
-      ? startupCode({ versionTimestamp })
-      : "SERVICE_INTERRUPTED",
-    notReached
-      ? "Service is starting up, please retry in a few seconds"
-      : "The service restarted while handling this request, please retry",
-    5,
-    { notDispatched: notReached }
-  );
-}
-
 export type RequestReach = { mayHaveReached: boolean };
 
 /**
@@ -186,6 +166,16 @@ export function containerFailureResponse(
     "Service is starting up, please retry in a few seconds",
     5,
     { notDispatched: true }
+  );
+}
+
+/** False for errors that say nothing about the running container, so it keeps its build check. */
+export function shouldInvalidateAfter(err: unknown): boolean {
+  return !(
+    err instanceof PayloadTooLargeError ||
+    err instanceof ContainerUnavailableError ||
+    err instanceof BuildMismatchError ||
+    err instanceof ReadyBudgetExceededError
   );
 }
 
@@ -464,9 +454,8 @@ export type FetchFromContainerOptions = {
   readyTiming?: ReadyTiming;
   /** Sticky across attempts: true once the user's request may have reached the app. */
   reach?: RequestReach;
-  /** Pre-dispatch budget. Ignored once the user's request may have reached the app. */
-  readyDeadline?: ReadyDeadline;
-  awaitBudget?: <T>(work: Promise<T>) => Promise<T>;
+  /** Epoch ms limit on waiting for start-up. Ignored once the user's request may have reached the app. */
+  readyDeadline?: number;
   attempts: number;
   baseDelayMs: number;
   sleep: (ms: number) => Promise<void>;
@@ -484,41 +473,26 @@ export async function fetchFromContainer(
 ): Promise<Response> {
   const method = opts.method.toUpperCase();
   const replayable = opts.replayable ?? (method === "GET" || method === "HEAD");
-  let mayHaveReached = opts.reach?.mayHaveReached === true;
-  const markReached = () => {
-    mayHaveReached = true;
-    if (opts.reach) opts.reach.mayHaveReached = true;
-  };
-  const budgetActive = () => Boolean(opts.readyDeadline) && !mayHaveReached;
-  const waitBudget = async <T>(work: Promise<T>): Promise<T> => {
-    if (!budgetActive() || !opts.awaitBudget) return work;
-    return opts.awaitBudget(work);
-  };
-  const assertBudget = () => {
-    if (budgetActive() && opts.readyDeadline?.expired()) {
-      throw new ReadyBudgetExceededError();
-    }
-  };
+  const reach = opts.reach ?? { mayHaveReached: false };
+  const withinBudget = <T>(work: Promise<T>): Promise<T> =>
+    awaitWithinBudget(work, reach.mayHaveReached ? undefined : opts.readyDeadline);
 
   for (let attempt = 1; ; attempt++) {
     let failure: unknown;
     let dispatched = false;
     try {
-      assertBudget();
       if (shouldEnsurePortsReadyOnAttempt(attempt, host.isRunning(), host.restored)) {
         const readyStarted = Date.now();
-        await waitBudget(host.ensureReady());
+        await withinBudget(host.ensureReady());
         if (opts.readyTiming) opts.readyTiming.readyMs += Date.now() - readyStarted;
       }
     } catch (err) {
-      if (err instanceof ReadyBudgetExceededError) throw err;
       if (!isTransientContainerError(err)) throw err;
       failure = err;
     }
 
     if (failure === undefined && opts.requireRestored && !host.restored) {
-      assertBudget();
-      await waitBudget(host.ensureRestored(opts.readyTiming));
+      await withinBudget(host.ensureRestored(opts.readyTiming));
     }
 
     if (failure === undefined && opts.requireRestored && !(host.restored && host.isRunning())) {
@@ -526,32 +500,31 @@ export async function fetchFromContainer(
     }
 
     if (failure === undefined) {
-      assertBudget();
       dispatched = true;
       try {
         const res = await host.dispatch(build());
         const libraryFailure = await libraryFailureText(res);
         if (libraryFailure === null) {
-          markReached();
+          reach.mayHaveReached = true;
           return res;
         }
         failure = libraryFailure;
         // Library 500s are not app responses. Only a maybe-reached proxy failure counts.
-        if (failureReach(libraryFailure) === "maybe-reached") markReached();
+        if (failureReach(libraryFailure) === "maybe-reached") reach.mayHaveReached = true;
       } catch (err) {
         if (!isTransientContainerError(err)) {
-          markReached();
+          reach.mayHaveReached = true;
           throw err;
         }
         failure = err;
-        if (failureReach(err) === "maybe-reached") markReached();
+        if (failureReach(err) === "maybe-reached") reach.mayHaveReached = true;
       }
     }
 
     // Only a container that is gone loses its check; real exits and new starts invalidate on their own.
     if (!host.isRunning()) host.invalidate(`${opts.label} failed: container is not running`);
     const attemptReach: FailureReach = dispatched ? failureReach(failure) : "not-reached";
-    const stickyReach: FailureReach = mayHaveReached ? "maybe-reached" : attemptReach;
+    const stickyReach: FailureReach = reach.mayHaveReached ? "maybe-reached" : attemptReach;
     const retry = attempt < opts.attempts && (replayable || stickyReach === "not-reached");
     host.log(
       `${opts.label} attempt ${attempt}/${opts.attempts} failed transient=true reach=${stickyReach}${
@@ -561,14 +534,6 @@ export async function fetchFromContainer(
     if (!retry) {
       throw new ContainerUnavailableError(errorText(failure), stickyReach);
     }
-    const delay = opts.baseDelayMs * attempt;
-    if (budgetActive() && opts.readyDeadline) {
-      const remaining = opts.readyDeadline.remainingMs();
-      if (remaining <= 0) throw new ReadyBudgetExceededError();
-      await opts.sleep(Math.min(delay, remaining));
-      assertBudget();
-    } else {
-      await opts.sleep(delay);
-    }
+    await withinBudget(opts.sleep(opts.baseDelayMs * attempt));
   }
 }

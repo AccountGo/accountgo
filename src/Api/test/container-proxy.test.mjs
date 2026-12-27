@@ -11,6 +11,7 @@ import {
   libraryFailureText,
 } from "../container-errors.ts";
 import { ContainerConfigError } from "../container-env.ts";
+import { ReadyBudgetExceededError } from "../ready-budget.ts";
 import {
   ContainerUnavailableError,
   PayloadTooLargeError,
@@ -22,9 +23,9 @@ import {
   isDocumentCaptureUploadRoute,
   maxRequestBodyBytesForRoute,
   payloadTooLargeResponse,
+  shouldInvalidateAfter,
   toRequest,
   turnstileActionForRoute,
-  unavailableResponse,
   watchContainerExit,
   MAX_LOGO_REQUEST_BYTES,
   MAX_DOCUMENT_CAPTURE_REQUEST_BYTES,
@@ -173,7 +174,7 @@ test('POST "Error proxying" (may have reached the app) returns 503 without a sec
     assert.ok(err instanceof ContainerUnavailableError);
     assert.equal(err.reach, "maybe-reached");
     assert.equal(host.sent.length, 1, "no second send");
-    const res = unavailableResponse(err);
+    const res = containerFailureResponse(err, err.reach === "maybe-reached");
     assert.equal(res.status, 503);
     assert.equal(res.headers.get("Retry-After"), "5");
   }
@@ -235,7 +236,7 @@ test("when retries run out the caller gets 503 with Retry-After, never the libra
   );
   assert.ok(err instanceof ContainerUnavailableError);
   assert.equal(host.sent.length, ATTEMPTS);
-  const res = unavailableResponse(err);
+  const res = containerFailureResponse(err, err.reach === "maybe-reached");
   assert.equal(res.status, 503);
   assert.equal(res.headers.get("Retry-After"), "5");
   assert.equal(res.headers.get("content-type"), "application/problem+json");
@@ -294,7 +295,7 @@ test("refresh whose response was lost returns 503 (session kept) and is not rese
     () => assert.fail("expected ContainerUnavailableError"),
     (e) => e
   );
-  const res = unavailableResponse(err);
+  const res = containerFailureResponse(err, err.reach === "maybe-reached");
   assert.ok(res.status >= 500, "never a 401");
   assert.equal(res.status, 503);
   assert.equal(host.sent.length, 1);
@@ -829,4 +830,16 @@ test("a GET whose first attempt may have reached the app stays reached if a late
   const res = containerFailureResponse(err, reach.mayHaveReached);
   assert.equal(await readCode(res), "SERVICE_INTERRUPTED");
   assert.equal(isNotDispatchedUnavailable(res), false);
+});
+
+test("only an unexplained proxy failure costs a running container its build check", () => {
+  for (const err of [
+    new PayloadTooLargeError("too large", 1),
+    new ContainerUnavailableError("not running", "not-reached"),
+    new BuildMismatchError("mismatch"),
+    new ReadyBudgetExceededError(),
+  ]) {
+    assert.equal(shouldInvalidateAfter(err), false, err.name);
+  }
+  assert.equal(shouldInvalidateAfter(new Error("unexpected")), true);
 });

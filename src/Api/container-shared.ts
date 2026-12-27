@@ -1,7 +1,7 @@
 import {
   BuildMismatchError,
   NOT_DISPATCHED_HEADER,
-  ServiceUnavailableCode,
+  type ServiceUnavailableCode,
   StartupInterruptedError,
   errorText,
   isNotDispatchedUnavailable,
@@ -34,7 +34,7 @@ export {
 export {
   BuildMismatchError,
   NOT_DISPATCHED_HEADER,
-  ServiceUnavailableCode,
+  type ServiceUnavailableCode,
   StartupInterruptedError,
   errorText,
   isNotDispatchedUnavailable,

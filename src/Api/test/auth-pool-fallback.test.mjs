@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import {
   AUTH_POOL_HEADER,
   AUTH_POOL_V1_FALLBACK,
-  MAX_AUTH_FALLBACK_BODY_BYTES,
   routePublicAuthRequest,
 } from "../auth-pool-fallback.ts";
 import { CAPACITY_POOL_HEADER } from "../container-capacity.ts";
@@ -16,7 +15,7 @@ import {
   serviceUnavailable,
   stripInternalResponseHeaders,
 } from "../container-errors.ts";
-import { ContainerUnavailableError, unavailableResponse } from "../container-proxy.ts";
+import { MAX_AUTH_REQUEST_BODY_BYTES, containerFailureResponse } from "../container-proxy.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -234,6 +233,41 @@ test("V1 stub.fetch throwing returns unmarked SERVICE_INTERRUPTED and does not r
   assert.equal(calls.v1Calls, 1);
 });
 
+test("a marked 503 whose body cannot be read still moves on to the other pool", async () => {
+  const unreadable = () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.error(new Error("Network connection lost"));
+        },
+      }),
+      { status: 503, headers: { [NOT_DISPATCHED_HEADER]: "1" } }
+    );
+  const run = (getV1Stub) => {
+    let nowMs = 0;
+    const request = new Request("https://api.accountgo.dev/api/auth/refresh", { method: "POST", body: "{}" });
+    return routePublicAuthRequest({
+      request,
+      url: new URL(request.url),
+      now: () => nowMs,
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
+      getV2Stub: () => ({ fetch: async () => unreadable() }),
+      getV1Stub,
+      logWarn: () => {},
+    });
+  };
+
+  const answered = await run(() => ({ fetch: async () => new Response("v1-ok") }));
+  assert.equal(await answered.text(), "v1-ok");
+
+  const exhausted = await run(() => ({ fetch: async () => unreadable() }));
+  assert.equal(exhausted.status, 503);
+  assert.equal(exhausted.headers.get("Retry-After"), "5");
+  assert.equal((await exhausted.json()).code, "SERVICE_STARTING");
+});
+
 test("a stub getter throwing returns unmarked SERVICE_INTERRUPTED and does not call the other pool again", async () => {
   const v2Getter = await assertStubThrow({ v2GetterThrows: true });
   assert.equal(v2Getter.v2Calls, 0);
@@ -245,7 +279,7 @@ test("a stub getter throwing returns unmarked SERVICE_INTERRUPTED and does not c
 });
 
 test("body over the 64 KiB cap returns 413 and calls neither pool (Content-Length and chunked)", async () => {
-  const oversized = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES + 1);
+  const oversized = "x".repeat(MAX_AUTH_REQUEST_BODY_BYTES + 1);
 
   async function assertRejected(req) {
     let v1Called = 0;
@@ -301,7 +335,7 @@ test("body over the 64 KiB cap returns 413 and calls neither pool (Content-Lengt
 });
 
 test("auth body at exactly 64 KiB is accepted and can still fall back", async () => {
-  const body = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES);
+  const body = "x".repeat(MAX_AUTH_REQUEST_BODY_BYTES);
   let v2BodyLen = 0;
   let v1BodyLen = 0;
   const req = new Request("https://api.accountgo.dev/api/auth/refresh", {
@@ -325,14 +359,14 @@ test("auth body at exactly 64 KiB is accepted and can still fall back", async ()
     }),
     logWarn: () => {},
   });
-  assert.equal(v2BodyLen, MAX_AUTH_FALLBACK_BODY_BYTES);
-  assert.equal(v1BodyLen, MAX_AUTH_FALLBACK_BODY_BYTES);
+  assert.equal(v2BodyLen, MAX_AUTH_REQUEST_BODY_BYTES);
+  assert.equal(v1BodyLen, MAX_AUTH_REQUEST_BODY_BYTES);
   assert.equal(res.status, 200);
 });
 
 test("internal x-accountgo-not-dispatched header is stripped at Worker exit from V1 marked 503s and un-replayed V2 marked 503s", async () => {
-  // Marked 503 from V1 (e.g. V1 unavailableResponse on a non-auth route)
-  const v1Marked = unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+  // Marked 503 from V1 (e.g. a cold V1 on a non-auth route)
+  const v1Marked = containerFailureResponse(new Error("not running"), false);
   assert.equal(v1Marked.headers.get(NOT_DISPATCHED_HEADER), "1");
   const v1ClientRes = stripInternalResponseHeaders(v1Marked);
   assert.equal(v1ClientRes.status, 503);
@@ -364,7 +398,7 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
       }),
       getV1Stub: () => ({
         async fetch() {
-          return unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+          return containerFailureResponse(new Error("not running"), false);
         },
       }),
       logWarn: () => {},
@@ -377,12 +411,8 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
   // Worker outer fetch wraps handleWorkerFetch with stripInternalResponseHeaders so every route strips it in one place
   const workerSource = fs.readFileSync(path.join(__dirname, "..", "worker.ts"), "utf8");
   assert.ok(
-    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(cleaned, env, ctx));"),
-    "expected worker.ts fetch() to strip internal headers at its single exit point"
-  );
-  assert.ok(
-    workerSource.includes("stripReadyBudgetHeader(headers);"),
-    "expected worker.ts fetch() to ignore a client-supplied ready budget header"
+    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(withoutReadyBudgetHeader(request), env, ctx));"),
+    "expected worker.ts fetch() to drop a client budget and strip internal headers at its single exit point"
   );
 });
 
@@ -403,9 +433,9 @@ test("not-dispatched header is set only on pre-dispatch 503 helpers and never on
   assert.equal(postInterrupted.headers.get(NOT_DISPATCHED_HEADER), null);
   assert.equal(isNotDispatchedUnavailable(postInterrupted), false);
 
-  const notReachedRes = unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+  const notReachedRes = containerFailureResponse(new Error("not running"), false);
   assert.equal(isNotDispatchedUnavailable(notReachedRes), true);
 
-  const maybeReachedRes = unavailableResponse(new ContainerUnavailableError("connection reset", "maybe-reached"));
+  const maybeReachedRes = containerFailureResponse(new Error("connection reset"), true);
   assert.equal(isNotDispatchedUnavailable(maybeReachedRes), false);
 });

@@ -8,7 +8,6 @@ import {
 import { constantTimeEqual } from "./constant-time";
 import {
   BuildMismatchError,
-  ContainerConfigError,
   StartupInterruptedError,
   buildContainerEnvVars,
   errorText,
@@ -20,19 +19,18 @@ import {
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
   READY_BUDGET_HEADER,
+  ReadyBudgetExceededError,
   SingleFlight,
   awaitWithinBudget,
   readyDeadlineFromHeader,
-  type ReadyDeadline,
 } from "./ready-budget";
 import {
-  ContainerUnavailableError,
-  PayloadTooLargeError,
   RestoreState,
   bufferRequest,
   containerFailureResponse,
   fetchFromContainer,
   maxRequestBodyBytesForRoute,
+  shouldInvalidateAfter,
   toRequest,
   watchContainerExit,
   type ContainerHost,
@@ -201,10 +199,6 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
     return flight;
   }
 
-  private waitForReadyBudget<T>(work: Promise<T>, deadline: ReadyDeadline | undefined): Promise<T> {
-    return deadline ? awaitWithinBudget(work, deadline) : work;
-  }
-
   private isContainerRunning(): boolean {
     return !!this.ctx.container?.running;
   }
@@ -352,6 +346,15 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
       return timed;
     };
 
+    const failed = (err: unknown, what: string, mayHaveReached = false): Response => {
+      const response = containerFailureResponse(err, mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp);
+      // Expected on a cold start: the Worker tries the other pool and logs one line for the whole request.
+      if (err instanceof ReadyBudgetExceededError) return response;
+      // initialize() already warns about a build mismatch.
+      if (!(err instanceof BuildMismatchError)) console.error(`[worker-v2] ${what}:`, err);
+      return finish(response);
+    };
+
     if (url.pathname === "/restart-container" || request.headers.get("x-restart-container") === "true") {
       const secret = this.env.SECRET_KEY || this.env.SECRET__key;
       const providedKey = request.headers.get("x-internal-key");
@@ -394,37 +397,18 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
     if (!shouldSkipPortsReady(this.isContainerRunning(), this.restored)) {
       try {
         const readyStarted = Date.now();
-        await this.waitForReadyBudget(this.ensurePortsReady(), readyDeadline);
+        await awaitWithinBudget(this.ensurePortsReady(), readyDeadline);
         readyTiming.readyMs += Date.now() - readyStarted;
       } catch (err) {
-        console.error("[worker-v2] Container startup timed out or failed:", err);
-        return finish(
-          containerFailureResponse(err, false, this.env.CF_VERSION_METADATA?.timestamp)
-        );
+        return failed(err, "Container startup timed out or failed");
       }
     }
 
     if (!this.restored) {
       try {
-        await this.waitForReadyBudget(this.ensureInitialized(readyTiming), readyDeadline);
-      } catch (prepErr: unknown) {
-        if (prepErr instanceof BuildMismatchError) {
-          return finish(
-            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-          );
-        }
-
-        if (prepErr instanceof ContainerConfigError) {
-          console.error(`[worker-v2] ${prepErr.message}`);
-          return finish(
-            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-          );
-        }
-
-        console.error("[worker-v2] Container initialization failed:", prepErr);
-        return finish(
-          containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-        );
+        await awaitWithinBudget(this.ensureInitialized(readyTiming), readyDeadline);
+      } catch (err) {
+        return failed(err, "Container initialization failed");
       }
     }
 
@@ -450,9 +434,6 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
         readyTiming,
         reach,
         readyDeadline,
-        awaitBudget: readyDeadline
-          ? (work) => awaitWithinBudget(work, readyDeadline)
-          : undefined,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,
@@ -466,19 +447,8 @@ export class AccountGoApiContainerV2 extends DurableObject<Env> {
 
       return finish(containerRes, [{ name: "container", dur: containerMs }]);
     } catch (err) {
-      console.error(
-        `[worker-v2] Proxy failed method=${request.method} path=${scrubbedRoute}: ${errorText(err)}`
-      );
-      if (
-        !(err instanceof PayloadTooLargeError) &&
-        !(err instanceof ContainerUnavailableError) &&
-        !(err instanceof BuildMismatchError)
-      ) {
-        this.invalidate("proxy failed");
-      }
-      return finish(
-        containerFailureResponse(err, reach.mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp)
-      );
+      if (shouldInvalidateAfter(err)) this.invalidate("proxy failed");
+      return failed(err, `Proxy failed method=${request.method} path=${scrubbedRoute}`, reach.mayHaveReached);
     }
   }
 }

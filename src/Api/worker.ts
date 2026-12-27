@@ -1,4 +1,4 @@
-import { Container, StopParams } from "@cloudflare/containers";
+import { Container, type StopParams } from "@cloudflare/containers";
 import {
   CAPACITY_HINT_HEADER,
   CAPACITY_POOL_HEADER,
@@ -14,7 +14,6 @@ import {
 } from "./container-capacity";
 import {
   BuildMismatchError,
-  ContainerConfigError,
   StartupInterruptedError,
   buildContainerEnvVars,
   errorText,
@@ -27,19 +26,14 @@ import {
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
-  PORT_POLL_INTERVAL_MS,
-  PORT_PROBE_TIMEOUT_MS,
   READY_BUDGET_HEADER,
+  ReadyBudgetExceededError,
   SingleFlight,
   awaitWithinBudget,
-  pollPortUntilReady,
   readyDeadlineFromHeader,
-  stripReadyBudgetHeader,
-  type ReadyDeadline,
+  withoutReadyBudgetHeader,
 } from "./ready-budget";
 import {
-  ContainerUnavailableError,
-  PayloadTooLargeError,
   RestoreState,
   bufferRequest,
   containerFailureResponse,
@@ -48,6 +42,7 @@ import {
   isDocumentCaptureWarmupRequest,
   maxRequestBodyBytesForRoute,
   readTurnstileAuthBody,
+  shouldInvalidateAfter,
   toRequest,
   turnstileActionForRoute,
   watchContainerExit,
@@ -138,36 +133,18 @@ export class AccountGoApiContainer extends Container<Env> {
   }
 
   private ensurePortsReady(): Promise<void> {
-    const flight = this.portsReadyFlight.run(() => this.startAndPollPorts());
-    // Keep-alive only. Correctness does not depend on this: the next request joins the same flight.
+    const flight = this.portsReadyFlight.run(async () => {
+      // A container that is not running comes back empty; it must be restored before it serves anything.
+      if (!this.container.running) this.invalidate("container is starting");
+      // Rejects as soon as the container exits, so the next request can start it again.
+      await this.startAndWaitForPorts({
+        ports: CONTAINER_PORT,
+        cancellationOptions: { portReadyTimeoutMS: PORT_READY_TIMEOUT_MS },
+      });
+    });
+    // Keep-alive only. The next request joins this flight if start-up is still running.
     this.ctx.waitUntil(flight.catch(() => {}));
     return flight;
-  }
-
-  private async startAndPollPorts(): Promise<void> {
-    // A container that is not running comes back empty; it must be restored before it serves anything.
-    if (!this.container.running) {
-      this.invalidate("container is starting");
-      await this.start();
-    }
-    const container = this.container;
-    await pollPortUntilReady({
-      port: CONTAINER_PORT,
-      deadlineAt: Date.now() + PORT_READY_TIMEOUT_MS,
-      pollIntervalMs: PORT_POLL_INTERVAL_MS,
-      probeTimeoutMs: PORT_PROBE_TIMEOUT_MS,
-      probe: async () => {
-        const probe = await container.getTcpPort(CONTAINER_PORT).fetch(`http://127.0.0.1:${CONTAINER_PORT}/`, {
-          method: "GET",
-          signal: AbortSignal.timeout(PORT_PROBE_TIMEOUT_MS),
-        });
-        void probe.body?.cancel();
-      },
-    });
-  }
-
-  private waitForReadyBudget<T>(work: Promise<T>, deadline: ReadyDeadline | undefined): Promise<T> {
-    return deadline ? awaitWithinBudget(work, deadline) : work;
   }
 
   /**
@@ -316,6 +293,15 @@ export class AccountGoApiContainer extends Container<Env> {
       return timed;
     };
 
+    const failed = (err: unknown, what: string, mayHaveReached = false): Response => {
+      const response = containerFailureResponse(err, mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp);
+      // Expected on a cold start: the Worker tries the other pool and logs one line for the whole request.
+      if (err instanceof ReadyBudgetExceededError) return response;
+      // initialize() already warns about a build mismatch.
+      if (!(err instanceof BuildMismatchError)) console.error(`[worker] ${what}:`, err);
+      return finish(response);
+    };
+
     // Handle restart endpoint
     if (url.pathname === "/restart-container" || request.headers.get("x-restart-container") === "true") {
       const secret = this.env.SECRET_KEY || this.env.SECRET__key;
@@ -362,38 +348,19 @@ export class AccountGoApiContainer extends Container<Env> {
     if (!shouldSkipPortsReady(this.container.running, this.restored)) {
       try {
         const readyStarted = Date.now();
-        await this.waitForReadyBudget(this.ensurePortsReady(), readyDeadline);
+        await awaitWithinBudget(this.ensurePortsReady(), readyDeadline);
         readyTiming.readyMs += Date.now() - readyStarted;
       } catch (err) {
-        console.error("[worker] Container startup timed out or failed:", err);
-        return finish(
-          containerFailureResponse(err, false, this.env.CF_VERSION_METADATA?.timestamp)
-        );
+        return failed(err, "Container startup timed out or failed");
       }
     }
 
     // 2. Build check (single-flight across concurrent requests)
     if (!this.restored) {
       try {
-        await this.waitForReadyBudget(this.ensureInitialized(readyTiming), readyDeadline);
-      } catch (prepErr: unknown) {
-        if (prepErr instanceof BuildMismatchError) {
-          return finish(
-            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-          );
-        }
-
-        if (prepErr instanceof ContainerConfigError) {
-          console.error(`[worker] ${prepErr.message}`);
-          return finish(
-            containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-          );
-        }
-
-        console.error("[worker] Container initialization failed:", prepErr);
-        return finish(
-          containerFailureResponse(prepErr, false, this.env.CF_VERSION_METADATA?.timestamp)
-        );
+        await awaitWithinBudget(this.ensureInitialized(readyTiming), readyDeadline);
+      } catch (err) {
+        return failed(err, "Container initialization failed");
       }
     }
 
@@ -419,9 +386,6 @@ export class AccountGoApiContainer extends Container<Env> {
         readyTiming,
         reach,
         readyDeadline,
-        awaitBudget: readyDeadline
-          ? (work) => awaitWithinBudget(work, readyDeadline)
-          : undefined,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,
@@ -435,19 +399,8 @@ export class AccountGoApiContainer extends Container<Env> {
       return finish(containerRes, [{ name: "container", dur: containerMs }]);
     } catch (err) {
       // Never rethrow: uncaught DO exceptions become Issues "failed invocation" with no Retry-After.
-      console.error(
-        `[worker] Proxy failed method=${request.method} path=${scrubbedRoute}: ${errorText(err)}`
-      );
-      if (
-        !(err instanceof PayloadTooLargeError) &&
-        !(err instanceof ContainerUnavailableError) &&
-        !(err instanceof BuildMismatchError)
-      ) {
-        this.invalidate("proxy failed");
-      }
-      return finish(
-        containerFailureResponse(err, reach.mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp)
-      );
+      if (shouldInvalidateAfter(err)) this.invalidate("proxy failed");
+      return failed(err, `Proxy failed method=${request.method} path=${scrubbedRoute}`, reach.mayHaveReached);
     }
   }
 }
@@ -529,10 +482,7 @@ async function verifyTurnstile(
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const headers = new Headers(request.headers);
-    stripReadyBudgetHeader(headers);
-    const cleaned = new Request(request, { headers });
-    return stripInternalResponseHeaders(await handleWorkerFetch(cleaned, env, ctx));
+    return stripInternalResponseHeaders(await handleWorkerFetch(withoutReadyBudgetHeader(request), env, ctx));
   },
 };
 

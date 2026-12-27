@@ -18,16 +18,12 @@ import {
   AUTH_FALLBACK_MIN_ROUND_MS,
   AUTH_POOL_ATTEMPT_BUDGET_MS,
   READY_BUDGET_HEADER,
-  defaultSleep,
 } from "./ready-budget.ts";
 import { scrubPathForLog } from "./server-timing.ts";
 
 /** Response header added when a pre-dispatch V2 503 fell back to V1. */
 export const AUTH_POOL_HEADER = "x-accountgo-auth-pool";
 export const AUTH_POOL_V1_FALLBACK = "v1-fallback";
-
-/** Maximum request body buffered for public auth routing. Same cap as every `/api/auth` write. */
-export const MAX_AUTH_FALLBACK_BODY_BYTES = MAX_AUTH_REQUEST_BODY_BYTES;
 
 export interface FetchStub {
   fetch(request: Request): Promise<Response>;
@@ -38,24 +34,23 @@ export interface RoutePublicAuthOptions {
   url: URL;
   getV2Stub: () => FetchStub;
   getV1Stub: () => FetchStub;
-  maxFallbackBodyBytes?: number;
   logWarn?: (message: string) => void;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
 
-async function readAuthBody(
-  request: Request,
-  maxBytes: number
-): Promise<ArrayBuffer | null> {
-  const buffered = await bufferRequest(request.url, request, new Headers(request.headers), {
-    maxBytes,
+const startingUp = (): Response =>
+  serviceUnavailable("SERVICE_STARTING", "Service is starting up, please retry in a few seconds", 5, {
+    notDispatched: true,
   });
-  return buffered.body;
-}
 
-async function readUnavailableCode(res: Response): Promise<{ code: string; response: Response }> {
-  const text = await res.text();
+/**
+ * Reads a marked 503 for its code and in case it is the final answer. The marker already proves the
+ * request was never sent, so an unreadable body loses only the code.
+ */
+async function readUnavailable(res: Response): Promise<{ code: string; response: Response }> {
+  const text = await res.text().catch(() => null);
+  if (text === null) return { code: "UNKNOWN", response: startingUp() };
   let code = "UNKNOWN";
   try {
     const parsed = JSON.parse(text) as { code?: unknown } | null;
@@ -93,7 +88,6 @@ function poolRequest(
   budgetMs: number
 ): Request {
   const headers = new Headers(request.headers);
-  headers.delete(READY_BUDGET_HEADER);
   headers.set(READY_BUDGET_HEADER, String(budgetMs));
   if (pool === "v2") {
     headers.set(CAPACITY_POOL_HEADER, "paid");
@@ -119,15 +113,16 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
     url,
     getV2Stub,
     getV1Stub,
-    maxFallbackBodyBytes = MAX_AUTH_FALLBACK_BODY_BYTES,
     logWarn = (msg) => console.warn(msg),
     now = Date.now,
-    sleep = defaultSleep,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   } = opts;
 
   let body: ArrayBuffer | null;
   try {
-    body = await readAuthBody(request, maxFallbackBodyBytes);
+    ({ body } = await bufferRequest(request.url, request, request.headers, {
+      maxBytes: MAX_AUTH_REQUEST_BODY_BYTES,
+    }));
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
       return payloadTooLargeResponse(err);
@@ -139,24 +134,22 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
   const deadlineAt = startedAt + AUTH_FALLBACK_DEADLINE_MS;
   let attempts = 0;
   let usedV1 = false;
-  let lastCode = "UNKNOWN";
-  let lastUnavailable: Response | null = null;
+  let last = { code: "UNKNOWN", response: startingUp() };
   let lastFromV1 = false;
 
   const finishFallbackLog = () => {
     if (!usedV1) return;
     logWarn(
-      `[worker] auth fallback path=${scrubPathForLog(url.pathname)} code=${lastCode} attempts=${attempts} waitedMs=${Math.max(0, now() - startedAt)}`
+      `[worker] auth fallback path=${scrubPathForLog(url.pathname)} code=${last.code} attempts=${attempts} waitedMs=${Math.max(0, now() - startedAt)}`
     );
   };
 
   while (now() < deadlineAt) {
     const roundStarted = now();
     for (const pool of ["v2", "v1"] as const) {
-      if (lastUnavailable && now() >= deadlineAt) break;
       const remaining = deadlineAt - now();
       if (remaining <= 0) break;
-      const budgetMs = Math.max(1, Math.min(AUTH_POOL_ATTEMPT_BUDGET_MS, remaining));
+      const budgetMs = Math.min(AUTH_POOL_ATTEMPT_BUDGET_MS, remaining);
       let res: Response;
       try {
         const stub = pool === "v2" ? getV2Stub() : getV1Stub();
@@ -179,31 +172,14 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
         finishFallbackLog();
         return pool === "v1" ? withFallbackHeader(res) : res;
       }
-      const unavailable = await readUnavailableCode(res);
-      lastCode = unavailable.code;
-      lastUnavailable = unavailable.response;
+      last = await readUnavailable(res);
       lastFromV1 = pool === "v1";
     }
 
-    if (now() >= deadlineAt) break;
-    const roundElapsed = now() - roundStarted;
-    if (roundElapsed < AUTH_FALLBACK_MIN_ROUND_MS) {
-      const waitMs = Math.min(
-        AUTH_FALLBACK_MIN_ROUND_MS - roundElapsed,
-        Math.max(0, deadlineAt - now())
-      );
-      if (waitMs > 0) await sleep(waitMs);
-    }
+    const waitMs = Math.min(roundStarted + AUTH_FALLBACK_MIN_ROUND_MS, deadlineAt) - now();
+    if (waitMs > 0) await sleep(waitMs);
   }
 
   finishFallbackLog();
-  if (!lastUnavailable) {
-    return serviceUnavailable(
-      "SERVICE_STARTING",
-      "Service is starting up, please retry in a few seconds",
-      5,
-      { notDispatched: true }
-    );
-  }
-  return lastFromV1 ? withFallbackHeader(lastUnavailable) : lastUnavailable;
+  return lastFromV1 ? withFallbackHeader(last.response) : last.response;
 }
