@@ -17,6 +17,7 @@
  *   readiness + the check first when either is false.
  */
 import {
+  BuildMismatchError,
   errorText,
   failureReach,
   isTransientContainerError,
@@ -25,7 +26,9 @@ import {
   startupCode,
   type FailureReach,
 } from "./container-errors.ts";
+import { ContainerConfigError } from "./container-env.ts";
 import { shouldEnsurePortsReadyOnAttempt, type ReadyTiming } from "./ports-ready.ts";
+import { ReadyBudgetExceededError, awaitWithinBudget } from "./ready-budget.ts";
 
 export class RestoreState {
   private epoch = 0;
@@ -126,20 +129,53 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
-export function unavailableResponse(
-  err: ContainerUnavailableError,
+export type RequestReach = { mayHaveReached: boolean };
+
+/**
+ * Maps a writer failure to the client response.
+ * `mayHaveReached` is about the user's request, not a build-check GET: a maybe-reached
+ * build check must still be treated as not having reached the app.
+ */
+export function containerFailureResponse(
+  err: unknown,
+  mayHaveReached: boolean,
   versionTimestamp?: string
 ): Response {
-  const notReached = err.reach === "not-reached";
+  if (err instanceof PayloadTooLargeError) {
+    return payloadTooLargeResponse(err);
+  }
+  if (mayHaveReached) {
+    return serviceUnavailable(
+      "SERVICE_INTERRUPTED",
+      "The service restarted while handling this request, please retry",
+      5
+    );
+  }
+  if (err instanceof ContainerConfigError) {
+    return serviceUnavailable(
+      "SERVICE_MISCONFIGURED",
+      "Service is not configured, please try again later",
+      60
+    );
+  }
+  if (err instanceof BuildMismatchError) {
+    return serviceUnavailable("SERVICE_UPDATING", err.message, 5, { notDispatched: true });
+  }
   return serviceUnavailable(
-    notReached
-      ? startupCode({ versionTimestamp })
-      : "SERVICE_INTERRUPTED",
-    notReached
-      ? "Service is starting up, please retry in a few seconds"
-      : "The service restarted while handling this request, please retry",
+    startupCode({ versionTimestamp }),
+    "Service is starting up, please retry in a few seconds",
     5,
-    { notDispatched: notReached }
+    { notDispatched: true }
+  );
+}
+
+/** False for errors that say nothing about the running container, so it keeps its build check. */
+export function shouldInvalidateAfter(err: unknown): boolean {
+  return !(
+    err instanceof PayloadTooLargeError ||
+    err instanceof ContainerUnavailableError ||
+    err instanceof BuildMismatchError ||
+    err instanceof ReadyBudgetExceededError
   );
 }
 
@@ -156,6 +192,9 @@ export function payloadTooLargeResponse(err: PayloadTooLargeError): Response {
     }
   );
 }
+
+/** Shared cap for every canonical `/api/auth` body except GET and HEAD. */
+export const MAX_AUTH_REQUEST_BODY_BYTES = 64 * 1024;
 
 export const MAX_LOGO_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_LOGO_REQUEST_BYTES = 2 * 1024 * 1024 + 64 * 1024; // 2 MiB file + 64 KiB multipart overhead
@@ -247,9 +286,19 @@ export function turnstileActionForRoute(pathname: string, method = "POST"): stri
   return TURNSTILE_AUTH_ACTIONS[raw] ?? TURNSTILE_AUTH_ACTIONS[canonical];
 }
 
+export function isAuthApiPath(pathname: string): boolean {
+  const segments = canonicalSegments(pathname);
+  return segments[0] === "api" && segments[1] === "auth";
+}
+
 export function maxRequestBodyBytesForRoute(pathname: string, method?: string): number | undefined {
+  const m = method?.toUpperCase();
+  // Auth DELETE and OPTIONS can carry a body, so this check runs before the method early-exit.
+  if (isAuthApiPath(pathname)) {
+    if (m === "GET" || m === "HEAD") return undefined;
+    return MAX_AUTH_REQUEST_BODY_BYTES;
+  }
   if (method) {
-    const m = method.toUpperCase();
     if (m === "GET" || m === "HEAD" || m === "DELETE" || m === "OPTIONS") {
       return undefined;
     }
@@ -257,7 +306,6 @@ export function maxRequestBodyBytesForRoute(pathname: string, method?: string): 
   if (isInvoiceLogoRoute(pathname)) {
     return MAX_LOGO_REQUEST_BYTES;
   }
-  const m = method?.toUpperCase();
   const segments = canonicalSegments(pathname);
   if (m === "POST" && isDocumentCaptureUploadRoute(pathname)) {
     return MAX_DOCUMENT_CAPTURE_REQUEST_BYTES;
@@ -360,6 +408,33 @@ export async function bufferRequest(
   return { url, method, headers, body };
 }
 
+export type TurnstileBodyRead =
+  | { ok: true; bodyText: string }
+  | { ok: false; response: Response };
+
+/**
+ * Reads a Turnstile-gated auth body with the shared auth cap.
+ * Oversized bodies return 413. Other read errors propagate so the caller can keep
+ * today's fallback-to-header behaviour.
+ */
+export async function readTurnstileAuthBody(
+  request: Request,
+  maxBytes = MAX_AUTH_REQUEST_BODY_BYTES
+): Promise<TurnstileBodyRead> {
+  try {
+    const buffered = await bufferRequest(request.url, request, new Headers(request.headers), {
+      maxBytes,
+    });
+    const bodyText = buffered.body ? new TextDecoder().decode(buffered.body) : "";
+    return { ok: true, bodyText };
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return { ok: false, response: payloadTooLargeResponse(err) };
+    }
+    throw err;
+  }
+}
+
 export function toRequest(buffered: BufferedRequest): Request {
   return new Request(buffered.url, {
     method: buffered.method,
@@ -377,6 +452,10 @@ export type FetchFromContainerOptions = {
   /** Resend after a failure that may have reached the app. Defaults to GET/HEAD only. */
   replayable?: boolean;
   readyTiming?: ReadyTiming;
+  /** Sticky across attempts: true once the user's request may have reached the app. */
+  reach?: RequestReach;
+  /** Epoch ms limit on waiting for start-up. Ignored once the user's request may have reached the app. */
+  readyDeadline?: number;
   attempts: number;
   baseDelayMs: number;
   sleep: (ms: number) => Promise<void>;
@@ -394,6 +473,9 @@ export async function fetchFromContainer(
 ): Promise<Response> {
   const method = opts.method.toUpperCase();
   const replayable = opts.replayable ?? (method === "GET" || method === "HEAD");
+  const reach = opts.reach ?? { mayHaveReached: false };
+  const withinBudget = <T>(work: Promise<T>): Promise<T> =>
+    awaitWithinBudget(work, reach.mayHaveReached ? undefined : opts.readyDeadline);
 
   for (let attempt = 1; ; attempt++) {
     let failure: unknown;
@@ -401,7 +483,7 @@ export async function fetchFromContainer(
     try {
       if (shouldEnsurePortsReadyOnAttempt(attempt, host.isRunning(), host.restored)) {
         const readyStarted = Date.now();
-        await host.ensureReady();
+        await withinBudget(host.ensureReady());
         if (opts.readyTiming) opts.readyTiming.readyMs += Date.now() - readyStarted;
       }
     } catch (err) {
@@ -410,7 +492,7 @@ export async function fetchFromContainer(
     }
 
     if (failure === undefined && opts.requireRestored && !host.restored) {
-      await host.ensureRestored(opts.readyTiming);
+      await withinBudget(host.ensureRestored(opts.readyTiming));
     }
 
     if (failure === undefined && opts.requireRestored && !(host.restored && host.isRunning())) {
@@ -422,26 +504,36 @@ export async function fetchFromContainer(
       try {
         const res = await host.dispatch(build());
         const libraryFailure = await libraryFailureText(res);
-        if (libraryFailure === null) return res;
+        if (libraryFailure === null) {
+          reach.mayHaveReached = true;
+          return res;
+        }
         failure = libraryFailure;
+        // Library 500s are not app responses. Only a maybe-reached proxy failure counts.
+        if (failureReach(libraryFailure) === "maybe-reached") reach.mayHaveReached = true;
       } catch (err) {
-        if (!isTransientContainerError(err)) throw err;
+        if (!isTransientContainerError(err)) {
+          reach.mayHaveReached = true;
+          throw err;
+        }
         failure = err;
+        if (failureReach(err) === "maybe-reached") reach.mayHaveReached = true;
       }
     }
 
     // Only a container that is gone loses its check; real exits and new starts invalidate on their own.
     if (!host.isRunning()) host.invalidate(`${opts.label} failed: container is not running`);
-    const reach: FailureReach = dispatched ? failureReach(failure) : "not-reached";
-    const retry = attempt < opts.attempts && (replayable || reach === "not-reached");
+    const attemptReach: FailureReach = dispatched ? failureReach(failure) : "not-reached";
+    const stickyReach: FailureReach = reach.mayHaveReached ? "maybe-reached" : attemptReach;
+    const retry = attempt < opts.attempts && (replayable || stickyReach === "not-reached");
     host.log(
-      `${opts.label} attempt ${attempt}/${opts.attempts} failed transient=true reach=${reach}${
+      `${opts.label} attempt ${attempt}/${opts.attempts} failed transient=true reach=${stickyReach}${
         retry ? "" : " giving up"
       }: ${errorText(failure).slice(0, 300)}`
     );
     if (!retry) {
-      throw new ContainerUnavailableError(errorText(failure), reach);
+      throw new ContainerUnavailableError(errorText(failure), stickyReach);
     }
-    await opts.sleep(opts.baseDelayMs * attempt);
+    await withinBudget(opts.sleep(opts.baseDelayMs * attempt));
   }
 }

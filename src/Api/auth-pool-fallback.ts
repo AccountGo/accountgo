@@ -7,14 +7,23 @@ import {
   isNotDispatchedUnavailable,
   serviceUnavailable,
 } from "./container-errors.ts";
+import {
+  MAX_AUTH_REQUEST_BODY_BYTES,
+  PayloadTooLargeError,
+  bufferRequest,
+  payloadTooLargeResponse,
+} from "./container-proxy.ts";
+import {
+  AUTH_FALLBACK_DEADLINE_MS,
+  AUTH_FALLBACK_MIN_ROUND_MS,
+  AUTH_POOL_ATTEMPT_BUDGET_MS,
+  READY_BUDGET_HEADER,
+} from "./ready-budget.ts";
 import { scrubPathForLog } from "./server-timing.ts";
 
 /** Response header added when a pre-dispatch V2 503 fell back to V1. */
 export const AUTH_POOL_HEADER = "x-accountgo-auth-pool";
 export const AUTH_POOL_V1_FALLBACK = "v1-fallback";
-
-/** Maximum request body buffered for V2 → V1 auth fallback (64 KiB). Larger bodies skip fallback. */
-export const MAX_AUTH_FALLBACK_BODY_BYTES = 64 * 1024;
 
 export interface FetchStub {
   fetch(request: Request): Promise<Response>;
@@ -25,85 +34,40 @@ export interface RoutePublicAuthOptions {
   url: URL;
   getV2Stub: () => FetchStub;
   getV1Stub: () => FetchStub;
-  maxFallbackBodyBytes?: number;
   logWarn?: (message: string) => void;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
-type PreparedBody =
-  | { canFallback: true; body: ArrayBuffer | null }
-  | { canFallback: false; body: BodyInit | null };
+const startingUp = (): Response =>
+  serviceUnavailable("SERVICE_STARTING", "Service is starting up, please retry in a few seconds", 5, {
+    notDispatched: true,
+  });
 
-async function prepareBodyForFallback(
-  request: Request,
-  maxBytes: number
-): Promise<PreparedBody> {
-  const method = request.method.toUpperCase();
-  if (method === "GET" || method === "HEAD" || request.body === null) {
-    return { canFallback: true, body: null };
-  }
-
-  const contentLength = request.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsed = parseInt(contentLength, 10);
-    if (!Number.isNaN(parsed) && parsed > maxBytes) {
-      return { canFallback: false, body: request.body };
-    }
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value || value.byteLength === 0) continue;
-    chunks.push(value);
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
-      // Body exceeded the fallback cap without a declared Content-Length (chunked stream).
-      // Reconstruct a single-use stream for V2 without buffering the rest and skip fallback.
-      const passthrough = new ReadableStream<Uint8Array>({
-        start(controller) {
-          for (const chunk of chunks) {
-            controller.enqueue(chunk);
-          }
-        },
-        async pull(controller) {
-          const next = await reader.read();
-          if (next.done) {
-            controller.close();
-            return;
-          }
-          if (next.value) controller.enqueue(next.value);
-        },
-        cancel(reason) {
-          return reader.cancel(reason);
-        },
-      });
-      return { canFallback: false, body: passthrough };
-    }
-  }
-
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { canFallback: true, body: combined.buffer };
-}
-
-async function readUnavailableCode(res: Response): Promise<string> {
+/**
+ * Reads a marked 503 for its code and in case it is the final answer. The marker already proves the
+ * request was never sent, so an unreadable body loses only the code.
+ */
+async function readUnavailable(res: Response): Promise<{ code: string; response: Response }> {
+  const text = await res.text().catch(() => null);
+  if (text === null) return { code: "UNKNOWN", response: startingUp() };
+  let code = "UNKNOWN";
   try {
-    const parsed = (await res.json()) as { code?: unknown } | null;
+    const parsed = JSON.parse(text) as { code?: unknown } | null;
     if (parsed && typeof parsed.code === "string" && parsed.code.length > 0) {
-      return parsed.code;
+      code = parsed.code;
     }
   } catch {
     // Body may not be JSON; fall back to unknown code.
   }
-  return "UNKNOWN";
+  return {
+    code,
+    response: new Response(text, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    }),
+  };
 }
 
 function withFallbackHeader(res: Response): Response {
@@ -117,10 +81,31 @@ function withFallbackHeader(res: Response): Response {
   });
 }
 
+function poolRequest(
+  request: Request,
+  body: ArrayBuffer | null,
+  pool: "v2" | "v1",
+  budgetMs: number
+): Request {
+  const headers = new Headers(request.headers);
+  headers.set(READY_BUDGET_HEADER, String(budgetMs));
+  if (pool === "v2") {
+    headers.set(CAPACITY_POOL_HEADER, "paid");
+  } else {
+    headers.delete(CAPACITY_POOL_HEADER);
+  }
+  return new Request(request.url, {
+    method: request.method,
+    headers,
+    body,
+    redirect: "manual",
+  });
+}
+
 /**
  * Routes a public pre-workspace auth request to the V2 paid pool when `auth_capacity` is enabled.
- * Replays once on V1 ONLY when V2 returns a 503 carrying `x-accountgo-not-dispatched: 1` and the
- * request body fit within the fallback cap.
+ * Alternates V2 and V1 with a short readiness budget until one answers or the deadline passes.
+ * Continues only after a marked not-dispatched 503. Bodies over the auth cap return 413 first.
  */
 export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Promise<Response> {
   const {
@@ -128,59 +113,73 @@ export async function routePublicAuthRequest(opts: RoutePublicAuthOptions): Prom
     url,
     getV2Stub,
     getV1Stub,
-    maxFallbackBodyBytes = MAX_AUTH_FALLBACK_BODY_BYTES,
     logWarn = (msg) => console.warn(msg),
+    now = Date.now,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   } = opts;
 
-  const v2Stub = getV2Stub();
-  const prepared = await prepareBodyForFallback(request, maxFallbackBodyBytes);
-  const v2Headers = new Headers(request.headers);
-  v2Headers.set(CAPACITY_POOL_HEADER, "paid");
-
-  const v2Init: RequestInit & { duplex?: "half" } = {
-    method: request.method,
-    headers: v2Headers,
-    body: prepared.body,
-    redirect: "manual",
-  };
-  if (prepared.body instanceof ReadableStream) {
-    v2Init.duplex = "half";
-  }
-
-  let v2Res: Response;
+  let body: ArrayBuffer | null;
   try {
-    v2Res = await v2Stub.fetch(new Request(request.url, v2Init));
+    ({ body } = await bufferRequest(request.url, request, request.headers, {
+      maxBytes: MAX_AUTH_REQUEST_BODY_BYTES,
+    }));
   } catch (err) {
-    // Per Cloudflare Durable Objects semantics, a thrown stub.fetch() error (e.g. network
-    // connection lost, DO reset/eviction, or overloaded) does NOT guarantee the DO's fetch()
-    // never dispatched the request to the container. Because auth endpoints (verify-otp,
-    // assertion/complete, refresh) are not idempotent, do not replay on V1.
+    if (err instanceof PayloadTooLargeError) {
+      return payloadTooLargeResponse(err);
+    }
+    throw err;
+  }
+
+  const startedAt = now();
+  const deadlineAt = startedAt + AUTH_FALLBACK_DEADLINE_MS;
+  let attempts = 0;
+  let usedV1 = false;
+  let last = { code: "UNKNOWN", response: startingUp() };
+  let lastFromV1 = false;
+
+  const finishFallbackLog = () => {
+    if (!usedV1) return;
     logWarn(
-      `[worker] auth V2 stub error path=${scrubPathForLog(url.pathname)}: ${errorText(err)}`
+      `[worker] auth fallback path=${scrubPathForLog(url.pathname)} code=${last.code} attempts=${attempts} waitedMs=${Math.max(0, now() - startedAt)}`
     );
-    return serviceUnavailable(
-      "SERVICE_INTERRUPTED",
-      "Upstream authentication error, please retry",
-      5
-    );
+  };
+
+  while (now() < deadlineAt) {
+    const roundStarted = now();
+    for (const pool of ["v2", "v1"] as const) {
+      const remaining = deadlineAt - now();
+      if (remaining <= 0) break;
+      const budgetMs = Math.min(AUTH_POOL_ATTEMPT_BUDGET_MS, remaining);
+      let res: Response;
+      try {
+        const stub = pool === "v2" ? getV2Stub() : getV1Stub();
+        res = await stub.fetch(poolRequest(request, body, pool, budgetMs));
+      } catch (err) {
+        // Getting or calling a stub can throw after the request may already be running.
+        // Do not replay on the other pool.
+        logWarn(
+          `[worker] auth ${pool === "v2" ? "V2" : "V1"} stub error path=${scrubPathForLog(url.pathname)}: ${errorText(err)}`
+        );
+        return serviceUnavailable(
+          "SERVICE_INTERRUPTED",
+          "Upstream authentication error, please retry",
+          5
+        );
+      }
+      attempts++;
+      if (pool === "v1") usedV1 = true;
+      if (!isNotDispatchedUnavailable(res)) {
+        finishFallbackLog();
+        return pool === "v1" ? withFallbackHeader(res) : res;
+      }
+      last = await readUnavailable(res);
+      lastFromV1 = pool === "v1";
+    }
+
+    const waitMs = Math.min(roundStarted + AUTH_FALLBACK_MIN_ROUND_MS, deadlineAt) - now();
+    if (waitMs > 0) await sleep(waitMs);
   }
 
-  if (!prepared.canFallback || !isNotDispatchedUnavailable(v2Res)) {
-    return v2Res;
-  }
-
-  const v2Code = await readUnavailableCode(v2Res);
-  logWarn(`[worker] auth fallback to V1 path=${scrubPathForLog(url.pathname)} code=${v2Code}`);
-
-  const v1Headers = new Headers(request.headers);
-  v1Headers.delete(CAPACITY_POOL_HEADER);
-  const v1Request = new Request(request.url, {
-    method: request.method,
-    headers: v1Headers,
-    body: prepared.body,
-    redirect: "manual",
-  });
-
-  const v1Res = await getV1Stub().fetch(v1Request);
-  return withFallbackHeader(v1Res);
+  finishFallbackLog();
+  return lastFromV1 ? withFallbackHeader(last.response) : last.response;
 }

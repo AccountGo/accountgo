@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import {
   AUTH_POOL_HEADER,
   AUTH_POOL_V1_FALLBACK,
-  MAX_AUTH_FALLBACK_BODY_BYTES,
   routePublicAuthRequest,
 } from "../auth-pool-fallback.ts";
 import { CAPACITY_POOL_HEADER } from "../container-capacity.ts";
@@ -16,7 +15,7 @@ import {
   serviceUnavailable,
   stripInternalResponseHeaders,
 } from "../container-errors.ts";
-import { ContainerUnavailableError, unavailableResponse } from "../container-proxy.ts";
+import { MAX_AUTH_REQUEST_BODY_BYTES, containerFailureResponse } from "../container-proxy.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -85,7 +84,7 @@ test("V2 pre-dispatch 503 replays once on V1 with identical method, body, and he
   assert.deepEqual(await res.json(), { accessToken: "v1-ok" });
 
   assert.equal(logs.length, 1);
-  assert.equal(logs[0], "[worker] auth fallback to V1 path=/api/auth/verify-otp code=SERVICE_STARTING");
+  assert.match(logs[0], /^\[worker\] auth fallback path=\/api\/auth\/verify-otp code=SERVICE_STARTING attempts=\d+ waitedMs=\d+$/);
   assert.ok(!logs[0].includes("keep-out"));
   assert.ok(!logs[0].includes("user@example.com"));
   assert.ok(!logs[0].includes("123456"));
@@ -182,93 +181,192 @@ test("V2 stub.fetch throwing returns 503 SERVICE_INTERRUPTED without replaying o
   assert.ok(logs[0].includes("path=/api/auth/mfa/webauthn/assertion/complete"));
 });
 
-test("body over the 64 KiB cap skips fallback (both Content-Length and chunked)", async () => {
-  const oversized = "x".repeat(MAX_AUTH_FALLBACK_BODY_BYTES + 1);
+async function assertStubThrow(opts) {
+  const logs = [];
+  const req = new Request("https://api.accountgo.dev/api/auth/verify-otp?secret=keep-out", {
+    method: "POST",
+    body: JSON.stringify({ email: "user@example.com", code: "123456" }),
+  });
+  let v1Calls = 0;
+  let v2Calls = 0;
+  const res = await routePublicAuthRequest({
+    request: req,
+    url: new URL(req.url),
+    getV2Stub: () => {
+      if (opts.v2GetterThrows) throw new Error("V2 stub unavailable");
+      return {
+        async fetch() {
+          v2Calls++;
+          if (opts.v2FetchThrows) throw new Error("V2 Durable Object reset");
+          return serviceUnavailable("SERVICE_STARTING", "starting", 5, { notDispatched: true });
+        },
+      };
+    },
+    getV1Stub: () => {
+      if (opts.v1GetterThrows) throw new Error("V1 stub unavailable");
+      return {
+        async fetch() {
+          v1Calls++;
+          if (opts.v1FetchThrows) throw new Error("V1 Durable Object reset");
+          return new Response("should not succeed", { status: 200 });
+        },
+      };
+    },
+    logWarn: (m) => logs.push(m),
+  });
+  assert.equal(res.status, 503);
+  assert.equal(isNotDispatchedUnavailable(res), false);
+  const payload = await res.json();
+  assert.equal(payload.code, "SERVICE_INTERRUPTED");
+  assert.equal(res.headers.get("Retry-After"), "5");
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes("path=/api/auth/verify-otp"));
+  assert.equal(logs[0].includes("keep-out"), false);
+  assert.equal(logs[0].includes("user@example.com"), false);
+  assert.equal(logs[0].includes("123456"), false);
+  return { v1Calls, v2Calls };
+}
 
-  // Case 1: declared Content-Length over cap
-  {
+test("V1 stub.fetch throwing returns unmarked SERVICE_INTERRUPTED and does not replay", async () => {
+  const calls = await assertStubThrow({ v1FetchThrows: true });
+  assert.equal(calls.v2Calls, 1);
+  assert.equal(calls.v1Calls, 1);
+});
+
+test("a marked 503 whose body cannot be read still moves on to the other pool", async () => {
+  const unreadable = () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.error(new Error("Network connection lost"));
+        },
+      }),
+      { status: 503, headers: { [NOT_DISPATCHED_HEADER]: "1" } }
+    );
+  const run = (getV1Stub) => {
+    let nowMs = 0;
+    const request = new Request("https://api.accountgo.dev/api/auth/refresh", { method: "POST", body: "{}" });
+    return routePublicAuthRequest({
+      request,
+      url: new URL(request.url),
+      now: () => nowMs,
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
+      getV2Stub: () => ({ fetch: async () => unreadable() }),
+      getV1Stub,
+      logWarn: () => {},
+    });
+  };
+
+  const answered = await run(() => ({ fetch: async () => new Response("v1-ok") }));
+  assert.equal(await answered.text(), "v1-ok");
+
+  const exhausted = await run(() => ({ fetch: async () => unreadable() }));
+  assert.equal(exhausted.status, 503);
+  assert.equal(exhausted.headers.get("Retry-After"), "5");
+  assert.equal((await exhausted.json()).code, "SERVICE_STARTING");
+});
+
+test("a stub getter throwing returns unmarked SERVICE_INTERRUPTED and does not call the other pool again", async () => {
+  const v2Getter = await assertStubThrow({ v2GetterThrows: true });
+  assert.equal(v2Getter.v2Calls, 0);
+  assert.equal(v2Getter.v1Calls, 0);
+
+  const v1Getter = await assertStubThrow({ v1GetterThrows: true });
+  assert.equal(v1Getter.v2Calls, 1);
+  assert.equal(v1Getter.v1Calls, 0);
+});
+
+test("body over the 64 KiB cap returns 413 and calls neither pool (Content-Length and chunked)", async () => {
+  const oversized = "x".repeat(MAX_AUTH_REQUEST_BODY_BYTES + 1);
+
+  async function assertRejected(req) {
     let v1Called = 0;
-    let v2BodyLen = 0;
-    const req = new Request("https://api.accountgo.dev/api/auth/verify-otp", {
+    let v2Called = 0;
+    const res = await routePublicAuthRequest({
+      request: req,
+      url: new URL(req.url),
+      getV2Stub: () => ({
+        async fetch() {
+          v2Called++;
+          return new Response("v2", { status: 200 });
+        },
+      }),
+      getV1Stub: () => ({
+        async fetch() {
+          v1Called++;
+          return new Response("v1", { status: 200 });
+        },
+      }),
+      logWarn: () => {},
+    });
+    assert.equal(v2Called, 0);
+    assert.equal(v1Called, 0);
+    assert.equal(res.status, 413);
+  }
+
+  await assertRejected(
+    new Request("https://api.accountgo.dev/api/auth/verify-otp", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "content-length": String(oversized.length),
       },
       body: oversized,
-    });
+    })
+  );
 
-    const res = await routePublicAuthRequest({
-      request: req,
-      url: new URL(req.url),
-      getV2Stub: () => ({
-        async fetch(r) {
-          v2BodyLen = (await r.text()).length;
-          return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
-        },
-      }),
-      getV1Stub: () => ({
-        async fetch() {
-          v1Called++;
-          return new Response("v1", { status: 200 });
-        },
-      }),
-      logWarn: () => {},
-    });
-
-    assert.equal(v2BodyLen, oversized.length);
-    assert.equal(v1Called, 0);
-    assert.equal(res.status, 503);
-    assert.equal(stripInternalResponseHeaders(res).headers.get(NOT_DISPATCHED_HEADER), null);
-  }
-
-  // Case 2: streamed body without Content-Length over cap
-  {
-    let v1Called = 0;
-    let v2BodyLen = 0;
-    const chunkA = new Uint8Array(40 * 1024).fill(65);
-    const chunkB = new Uint8Array(30 * 1024).fill(66);
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(chunkA);
-        controller.enqueue(chunkB);
-        controller.close();
-      },
-    });
-    const req = new Request("https://api.accountgo.dev/api/auth/verify-otp", {
+  const chunkA = new Uint8Array(40 * 1024).fill(65);
+  const chunkB = new Uint8Array(30 * 1024).fill(66);
+  await assertRejected(
+    new Request("https://api.accountgo.dev/api/auth/verify-otp", {
       method: "POST",
-      body: stream,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(chunkA);
+          controller.enqueue(chunkB);
+          controller.close();
+        },
+      }),
       duplex: "half",
-    });
+    })
+  );
+});
 
-    const res = await routePublicAuthRequest({
-      request: req,
-      url: new URL(req.url),
-      getV2Stub: () => ({
-        async fetch(r) {
-          v2BodyLen = (await r.arrayBuffer()).byteLength;
-          return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
-        },
-      }),
-      getV1Stub: () => ({
-        async fetch() {
-          v1Called++;
-          return new Response("v1", { status: 200 });
-        },
-      }),
-      logWarn: () => {},
-    });
-
-    assert.equal(v2BodyLen, chunkA.byteLength + chunkB.byteLength);
-    assert.equal(v1Called, 0);
-    assert.equal(res.status, 503);
-    assert.equal(stripInternalResponseHeaders(res).headers.get(NOT_DISPATCHED_HEADER), null);
-  }
+test("auth body at exactly 64 KiB is accepted and can still fall back", async () => {
+  const body = "x".repeat(MAX_AUTH_REQUEST_BODY_BYTES);
+  let v2BodyLen = 0;
+  let v1BodyLen = 0;
+  const req = new Request("https://api.accountgo.dev/api/auth/refresh", {
+    method: "POST",
+    body,
+  });
+  const res = await routePublicAuthRequest({
+    request: req,
+    url: new URL(req.url),
+    getV2Stub: () => ({
+      async fetch(r) {
+        v2BodyLen = (await r.arrayBuffer()).byteLength;
+        return serviceUnavailable("SERVICE_STARTING", "Starting", 5, { notDispatched: true });
+      },
+    }),
+    getV1Stub: () => ({
+      async fetch(r) {
+        v1BodyLen = (await r.arrayBuffer()).byteLength;
+        return new Response("v1", { status: 200 });
+      },
+    }),
+    logWarn: () => {},
+  });
+  assert.equal(v2BodyLen, MAX_AUTH_REQUEST_BODY_BYTES);
+  assert.equal(v1BodyLen, MAX_AUTH_REQUEST_BODY_BYTES);
+  assert.equal(res.status, 200);
 });
 
 test("internal x-accountgo-not-dispatched header is stripped at Worker exit from V1 marked 503s and un-replayed V2 marked 503s", async () => {
-  // Marked 503 from V1 (e.g. V1 unavailableResponse on a non-auth route)
-  const v1Marked = unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+  // Marked 503 from V1 (e.g. a cold V1 on a non-auth route)
+  const v1Marked = containerFailureResponse(new Error("not running"), false);
   assert.equal(v1Marked.headers.get(NOT_DISPATCHED_HEADER), "1");
   const v1ClientRes = stripInternalResponseHeaders(v1Marked);
   assert.equal(v1ClientRes.status, 503);
@@ -284,10 +382,15 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
 
   // Fallback where V1 itself returns a marked 503: after Worker exit strip, client gets auth-pool header without not-dispatched
   const req = new Request("https://api.accountgo.dev/api/auth/google/start", { method: "GET" });
+  let nowMs = 0;
   const fallbackRes = stripInternalResponseHeaders(
     await routePublicAuthRequest({
       request: req,
       url: new URL(req.url),
+      now: () => nowMs,
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
       getV2Stub: () => ({
         async fetch() {
           return serviceUnavailable("SERVICE_STARTING", "V2 starting", 5, { notDispatched: true });
@@ -295,7 +398,7 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
       }),
       getV1Stub: () => ({
         async fetch() {
-          return unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+          return containerFailureResponse(new Error("not running"), false);
         },
       }),
       logWarn: () => {},
@@ -308,8 +411,8 @@ test("internal x-accountgo-not-dispatched header is stripped at Worker exit from
   // Worker outer fetch wraps handleWorkerFetch with stripInternalResponseHeaders so every route strips it in one place
   const workerSource = fs.readFileSync(path.join(__dirname, "..", "worker.ts"), "utf8");
   assert.ok(
-    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(request, env, ctx));"),
-    "expected worker.ts fetch() to strip internal headers at its single exit point"
+    workerSource.includes("return stripInternalResponseHeaders(await handleWorkerFetch(withoutReadyBudgetHeader(request), env, ctx));"),
+    "expected worker.ts fetch() to drop a client budget and strip internal headers at its single exit point"
   );
 });
 
@@ -330,21 +433,9 @@ test("not-dispatched header is set only on pre-dispatch 503 helpers and never on
   assert.equal(postInterrupted.headers.get(NOT_DISPATCHED_HEADER), null);
   assert.equal(isNotDispatchedUnavailable(postInterrupted), false);
 
-  const notReachedRes = unavailableResponse(new ContainerUnavailableError("not running", "not-reached"));
+  const notReachedRes = containerFailureResponse(new Error("not running"), false);
   assert.equal(isNotDispatchedUnavailable(notReachedRes), true);
 
-  const maybeReachedRes = unavailableResponse(new ContainerUnavailableError("connection reset", "maybe-reached"));
+  const maybeReachedRes = containerFailureResponse(new Error("connection reset"), true);
   assert.equal(isNotDispatchedUnavailable(maybeReachedRes), false);
-
-  // Verify V2 DO marks all pre-dispatch 503 paths (in fetch() before proxy fetchFromContainer) and no post-dispatch catch-all path.
-  const v2Source = fs.readFileSync(path.join(__dirname, "..", "worker-container-v2.ts"), "utf8");
-  const fetchStart = v2Source.indexOf("async fetch(request: Request)");
-  const dispatchIdx = v2Source.lastIndexOf("fetchFromContainer(");
-  assert.ok(fetchStart > 0 && dispatchIdx > fetchStart, "expected proxy fetchFromContainer call in worker-container-v2.ts fetch()");
-  const preDispatchSection = v2Source.slice(fetchStart, dispatchIdx);
-  const postDispatchSection = v2Source.slice(dispatchIdx);
-
-  const preMatches = preDispatchSection.match(/notDispatched:\s*true/g) ?? [];
-  assert.equal(preMatches.length, 3, "expected 3 pre-dispatch notDispatched: true markers (portsReady, BuildMismatch, ensureInitialized)");
-  assert.equal(/notDispatched:\s*true/.test(postDispatchSection), false, "post-dispatch catch-all must not set notDispatched: true");
 });

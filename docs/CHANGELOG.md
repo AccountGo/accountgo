@@ -69,6 +69,7 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Security
 
+- Sign-in endpoints now reject oversized requests on Cloudflare deployments.
 - Assistant workspace queries now replace customer, vendor, bank account, and person names with per-session pseudonyms and mask contacts, addresses, tax identifiers, and free-text notes before sending data to the AI model, restoring authorized names only in the browser.
 
 - Updated ASP.NET Core and .NET libraries to fix denial-of-service vulnerabilities (CVE-2026-133292, CVE-2026-136581 and CVE-2026-128145).

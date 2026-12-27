@@ -2,24 +2,30 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LIBRARY_FAILURE_PREFIXES,
+  BuildMismatchError,
+  NOT_DISPATCHED_HEADER,
   StartupInterruptedError,
   failureReach,
+  isNotDispatchedUnavailable,
   isStartupTransient,
   libraryFailureText,
 } from "../container-errors.ts";
+import { ContainerConfigError } from "../container-env.ts";
+import { ReadyBudgetExceededError } from "../ready-budget.ts";
 import {
   ContainerUnavailableError,
   PayloadTooLargeError,
   RestoreState,
   bufferRequest,
+  containerFailureResponse,
   fetchFromContainer,
   isInvoiceLogoRoute,
   isDocumentCaptureUploadRoute,
   maxRequestBodyBytesForRoute,
   payloadTooLargeResponse,
+  shouldInvalidateAfter,
   toRequest,
   turnstileActionForRoute,
-  unavailableResponse,
   watchContainerExit,
   MAX_LOGO_REQUEST_BYTES,
   MAX_DOCUMENT_CAPTURE_REQUEST_BYTES,
@@ -28,7 +34,9 @@ import {
   MAX_ASSISTANT_RUN_STREAM_BODY_BYTES,
   MAX_DOCUMENT_LIBRARY_UPLOAD_BYTES,
   MAX_DOCUMENT_LIBRARY_ACTION_BYTES,
+  MAX_AUTH_REQUEST_BODY_BYTES,
   isDocumentLibraryUploadRoute,
+  readTurnstileAuthBody,
 } from "../container-proxy.ts";
 
 const ATTEMPTS = 4;
@@ -166,7 +174,7 @@ test('POST "Error proxying" (may have reached the app) returns 503 without a sec
     assert.ok(err instanceof ContainerUnavailableError);
     assert.equal(err.reach, "maybe-reached");
     assert.equal(host.sent.length, 1, "no second send");
-    const res = unavailableResponse(err);
+    const res = containerFailureResponse(err, err.reach === "maybe-reached");
     assert.equal(res.status, 503);
     assert.equal(res.headers.get("Retry-After"), "5");
   }
@@ -228,7 +236,7 @@ test("when retries run out the caller gets 503 with Retry-After, never the libra
   );
   assert.ok(err instanceof ContainerUnavailableError);
   assert.equal(host.sent.length, ATTEMPTS);
-  const res = unavailableResponse(err);
+  const res = containerFailureResponse(err, err.reach === "maybe-reached");
   assert.equal(res.status, 503);
   assert.equal(res.headers.get("Retry-After"), "5");
   assert.equal(res.headers.get("content-type"), "application/problem+json");
@@ -287,7 +295,7 @@ test("refresh whose response was lost returns 503 (session kept) and is not rese
     () => assert.fail("expected ContainerUnavailableError"),
     (e) => e
   );
-  const res = unavailableResponse(err);
+  const res = containerFailureResponse(err, err.reach === "maybe-reached");
   assert.ok(res.status >= 500, "never a 401");
   assert.equal(res.status, 503);
   assert.equal(host.sent.length, 1);
@@ -356,6 +364,124 @@ test("isInvoiceLogoRoute and maxRequestBodyBytesForRoute handle variants, percen
   assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "GET"), undefined);
   assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "DELETE"), undefined);
   assert.equal(maxRequestBodyBytesForRoute("/api/other", "PUT"), undefined);
+});
+
+test("canonical /api/auth paths limit every method except GET and HEAD, including DELETE and OPTIONS", () => {
+  assert.equal(MAX_AUTH_REQUEST_BODY_BYTES, 64 * 1024);
+  const limited = [
+    ["/api/auth/verify-otp", "POST"],
+    ["/api/auth/refresh", "PUT"],
+    ["/api/auth/oauth/revoke", "DELETE"],
+    ["/api/auth/google/start", "OPTIONS"],
+    ["/API/Auth/Send-Otp/", "post"],
+    ["/api//auth//signup", "PATCH"],
+    ["/api/auth/%76erify-otp", "POST"],
+    ["/api/auth/verify%2dotp", "DELETE"],
+    ["/api/%61uth/refresh", "OPTIONS"],
+  ];
+  for (const [path, method] of limited) {
+    assert.equal(
+      maxRequestBodyBytesForRoute(path, method),
+      MAX_AUTH_REQUEST_BODY_BYTES,
+      `${method} ${path}`
+    );
+  }
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/verify-otp", "GET"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/verify-otp", "HEAD"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/auth/google/start", "get"), undefined);
+  // Non-auth DELETE and OPTIONS stay unlimited.
+  assert.equal(maxRequestBodyBytesForRoute("/api/documents/cap_abc", "DELETE"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/sales/invoices", "OPTIONS"), undefined);
+  assert.equal(maxRequestBodyBytesForRoute("/api/invoice-branding/logo", "DELETE"), undefined);
+});
+
+test("bufferRequest accepts an auth body at 64 KiB and rejects one byte over, with or without Content-Length", async () => {
+  const limit = MAX_AUTH_REQUEST_BODY_BYTES;
+  const exact = new Request("http://app.test/api/auth/refresh", {
+    method: "POST",
+    body: new Uint8Array(limit),
+  });
+  const buffered = await bufferRequest(exact.url, exact, new Headers(exact.headers), {
+    maxBytes: maxRequestBodyBytesForRoute("/api/auth/refresh", "POST"),
+  });
+  assert.equal(buffered.body?.byteLength, limit);
+
+  const declaredOver = new Request("http://app.test/api/auth/refresh", {
+    method: "POST",
+    headers: { "content-length": String(limit + 1) },
+    body: new Uint8Array(limit + 1),
+  });
+  await assert.rejects(
+    () =>
+      bufferRequest(declaredOver.url, declaredOver, new Headers(declaredOver.headers), {
+        maxBytes: maxRequestBodyBytesForRoute("/api/auth/refresh", "POST"),
+      }),
+    (error) => error instanceof PayloadTooLargeError && error.maxBytes === limit
+  );
+
+  const chunkedOver = new Request("http://app.test/API/Auth/Verify-Otp", {
+    method: "DELETE",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(limit));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+  await assert.rejects(
+    () =>
+      bufferRequest(chunkedOver.url, chunkedOver, new Headers(chunkedOver.headers), {
+        maxBytes: maxRequestBodyBytesForRoute("/api/auth/%76erify-otp", "DELETE"),
+      }),
+    (error) => error instanceof PayloadTooLargeError && error.maxBytes === limit
+  );
+});
+
+test("readTurnstileAuthBody accepts 64 KiB and rejects one byte over without needing the token check", async () => {
+  const limit = MAX_AUTH_REQUEST_BODY_BYTES;
+  const exactPayload = "x".repeat(limit);
+  const exact = new Request("https://api.accountgo.dev/api/auth/send-otp", {
+    method: "POST",
+    headers: { "content-length": String(limit) },
+    body: exactPayload,
+  });
+  const exactRead = await readTurnstileAuthBody(exact);
+  assert.equal(exactRead.ok, true);
+  assert.equal(exactRead.bodyText.length, limit);
+
+  const declaredOver = new Request("https://api.accountgo.dev/api/auth/signup", {
+    method: "POST",
+    headers: { "content-length": String(limit + 1) },
+    body: "y".repeat(limit + 1),
+  });
+  const declaredRead = await readTurnstileAuthBody(declaredOver);
+  assert.equal(declaredRead.ok, false);
+  assert.equal(declaredRead.response.status, 413);
+
+  const chunkedOver = new Request("https://api.accountgo.dev/api/auth/verify%2dotp", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(limit));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+  const chunkedRead = await readTurnstileAuthBody(chunkedOver);
+  assert.equal(chunkedRead.ok, false);
+  assert.equal(chunkedRead.response.status, 413);
+
+  const invalidJson = new Request("https://api.accountgo.dev/api/auth/send-otp", {
+    method: "POST",
+    body: "{not-json",
+  });
+  const invalidRead = await readTurnstileAuthBody(invalidJson);
+  assert.equal(invalidRead.ok, true);
+  assert.equal(invalidRead.bodyText, "{not-json");
 });
 
 test("document capture and assistant routes have canonical method-specific request bounds", () => {
@@ -580,4 +706,140 @@ test("payloadTooLargeResponse returns 413 application/problem+json", async () =>
   assert.equal(json.status, 413);
   assert.equal(json.title, "Payload Too Large");
   assert.match(json.detail, /100 bytes/);
+});
+
+async function readCode(res) {
+  const body = await res.json();
+  return body.code;
+}
+
+test("containerFailureResponse maps every failure row without reading a build-check reach", async () => {
+  const versionTimestamp = new Date().toISOString();
+
+  const tooLarge = containerFailureResponse(
+    new PayloadTooLargeError("too large", 64),
+    false,
+    versionTimestamp
+  );
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get(NOT_DISPATCHED_HEADER), null);
+
+  const reached = containerFailureResponse(new Error("socket hang up"), true, versionTimestamp);
+  assert.equal(reached.status, 503);
+  assert.equal(await readCode(reached), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(reached), false);
+
+  const reachedMismatch = containerFailureResponse(
+    new BuildMismatchError("mismatch"),
+    true,
+    versionTimestamp
+  );
+  assert.equal(await readCode(reachedMismatch), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(reachedMismatch), false);
+
+  const misconfigured = containerFailureResponse(
+    new ContainerConfigError("DatabaseProvider must be Postgres"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(misconfigured.status, 503);
+  assert.equal(await readCode(misconfigured), "SERVICE_MISCONFIGURED");
+  assert.equal(misconfigured.headers.get("Retry-After"), "60");
+  assert.equal(isNotDispatchedUnavailable(misconfigured), false);
+
+  const mismatch = containerFailureResponse(
+    new BuildMismatchError("Container build version mismatch, reloading..."),
+    false,
+    versionTimestamp
+  );
+  assert.equal(await readCode(mismatch), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(mismatch), true);
+
+  const startup = containerFailureResponse(
+    new Error("Build check failed with status 500"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(startup.status, 503);
+  assert.equal(await readCode(startup), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(startup), true);
+
+  const interrupted = containerFailureResponse(new StartupInterruptedError(), false, versionTimestamp);
+  assert.equal(isNotDispatchedUnavailable(interrupted), true);
+
+  // A maybe-reached build-check error describes the check, not the user request.
+  const buildCheckMaybe = containerFailureResponse(
+    new ContainerUnavailableError("connection reset", "maybe-reached"),
+    false,
+    versionTimestamp
+  );
+  assert.equal(await readCode(buildCheckMaybe), "SERVICE_UPDATING");
+  assert.equal(isNotDispatchedUnavailable(buildCheckMaybe), true);
+});
+
+test("build-check and readiness failures never dispatch the user request", async () => {
+  const cases = [
+    new BuildMismatchError("mismatch"),
+    new StartupInterruptedError(),
+    new Error("Build check failed with status 500"),
+    new ContainerUnavailableError("connection reset", "maybe-reached"),
+  ];
+  for (const failure of cases) {
+    const host = makeHost([], { running: true, restored: false });
+    host.ensureRestored = async () => {
+      host.events.push("restore");
+      throw failure;
+    };
+    const reach = { mayHaveReached: false };
+    await assert.rejects(() => run(host, post(), { reach }), (err) => err === failure);
+    assert.equal(host.sent.length, 0, String(failure));
+    assert.equal(reach.mayHaveReached, false, String(failure));
+    const res = containerFailureResponse(failure, reach.mayHaveReached);
+    assert.equal(res.status, failure instanceof PayloadTooLargeError ? 413 : 503);
+  }
+
+  const readyHost = makeHost([], { running: false, restored: false });
+  readyHost.ensureReady = async () => {
+    readyHost.events.push("ready");
+    throw new Error("container failed to become ready");
+  };
+  const readyReach = { mayHaveReached: false };
+  await assert.rejects(() => run(readyHost, post(), { reach: readyReach }));
+  assert.equal(readyHost.sent.length, 0);
+  assert.equal(readyReach.mayHaveReached, false);
+});
+
+test("a GET whose first attempt may have reached the app stays reached if a later readiness check fails", async () => {
+  const host = makeHost([library500("Container suddenly disconnected, try again")]);
+  const originalReady = host.ensureReady.bind(host);
+  host.ensureReady = async () => {
+    if (host.sent.length > 0) {
+      host.events.push("ready");
+      throw new Error("The container is not running");
+    }
+    await originalReady();
+  };
+  const reach = { mayHaveReached: false };
+  const err = await run(host, get(), { reach }).then(
+    () => assert.fail("expected ContainerUnavailableError"),
+    (e) => e
+  );
+  assert.ok(err instanceof ContainerUnavailableError);
+  assert.equal(host.sent.length, 1);
+  assert.equal(reach.mayHaveReached, true);
+  const res = containerFailureResponse(err, reach.mayHaveReached);
+  assert.equal(await readCode(res), "SERVICE_INTERRUPTED");
+  assert.equal(isNotDispatchedUnavailable(res), false);
+});
+
+test("only an unexplained proxy failure costs a running container its build check", () => {
+  for (const err of [
+    new PayloadTooLargeError("too large", 1),
+    new ContainerUnavailableError("not running", "not-reached"),
+    new BuildMismatchError("mismatch"),
+    new ReadyBudgetExceededError(),
+  ]) {
+    assert.equal(shouldInvalidateAfter(err), false, err.name);
+  }
+  assert.equal(shouldInvalidateAfter(new Error("unexpected")), true);
 });

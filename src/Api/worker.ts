@@ -1,4 +1,4 @@
-import { Container, StopParams } from "@cloudflare/containers";
+import { Container, type StopParams } from "@cloudflare/containers";
 import {
   CAPACITY_HINT_HEADER,
   CAPACITY_POOL_HEADER,
@@ -14,35 +14,40 @@ import {
 } from "./container-capacity";
 import {
   BuildMismatchError,
-  ContainerConfigError,
   StartupInterruptedError,
   buildContainerEnvVars,
   errorText,
   isStartupTransient,
-  isTransientContainerError,
   requirePersistentDatabase,
   resolveInternalSyncKey,
   serviceUnavailable,
   sleep,
-  startupCode,
   stripInternalResponseHeaders,
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
-  ContainerUnavailableError,
-  PayloadTooLargeError,
+  READY_BUDGET_HEADER,
+  ReadyBudgetExceededError,
+  SingleFlight,
+  awaitWithinBudget,
+  readyDeadlineFromHeader,
+  withoutReadyBudgetHeader,
+} from "./ready-budget";
+import {
   RestoreState,
   bufferRequest,
+  containerFailureResponse,
   fetchFromContainer,
   isDocumentCaptureUploadRoute,
   isDocumentCaptureWarmupRequest,
   maxRequestBodyBytesForRoute,
-  payloadTooLargeResponse,
+  readTurnstileAuthBody,
+  shouldInvalidateAfter,
   toRequest,
   turnstileActionForRoute,
-  unavailableResponse,
   watchContainerExit,
   type ContainerHost,
+  type RequestReach,
 } from "./container-proxy";
 import { constantTimeEqual } from "./constant-time";
 import { routePublicAuthRequest } from "./auth-pool-fallback";
@@ -76,6 +81,7 @@ const CONTAINER_RETRY_BASE_DELAY_MS = 750;
 export class AccountGoApiContainer extends Container<Env> {
   private readonly restoreState = new RestoreState();
   private readonly host: ContainerHost;
+  private readonly portsReadyFlight = new SingleFlight<void>();
   private initPromise: Promise<void> | null = null;
   private loggedMismatch = false;
 
@@ -126,13 +132,19 @@ export class AccountGoApiContainer extends Container<Env> {
     }
   }
 
-  private async ensurePortsReady(): Promise<void> {
-    // A container that is not running comes back empty; it must be restored before it serves anything.
-    if (!this.container.running) this.invalidate("container is starting");
-    await this.startAndWaitForPorts({
-      ports: CONTAINER_PORT,
-      cancellationOptions: { portReadyTimeoutMS: PORT_READY_TIMEOUT_MS },
+  private ensurePortsReady(): Promise<void> {
+    const flight = this.portsReadyFlight.run(async () => {
+      // A container that is not running comes back empty; it must be restored before it serves anything.
+      if (!this.container.running) this.invalidate("container is starting");
+      // Rejects as soon as the container exits, so the next request can start it again.
+      await this.startAndWaitForPorts({
+        ports: CONTAINER_PORT,
+        cancellationOptions: { portReadyTimeoutMS: PORT_READY_TIMEOUT_MS },
+      });
     });
+    // Keep-alive only. The next request joins this flight if start-up is still running.
+    this.ctx.waitUntil(flight.catch(() => {}));
+    return flight;
   }
 
   /**
@@ -261,6 +273,7 @@ export class AccountGoApiContainer extends Container<Env> {
     const cold = !this.restored;
     const scrubbedRoute = scrubPathForLog(url.pathname);
     const readyTiming: ReadyTiming = { readyMs: 0 };
+    const readyDeadline = readyDeadlineFromHeader(request.headers.get(READY_BUDGET_HEADER));
 
     const finish = (response: Response, extra: TimingSegment[] = []): Response => {
       const workerMs = Date.now() - workerStarted;
@@ -278,6 +291,15 @@ export class AccountGoApiContainer extends Container<Env> {
         workerMs,
       });
       return timed;
+    };
+
+    const failed = (err: unknown, what: string, mayHaveReached = false): Response => {
+      const response = containerFailureResponse(err, mayHaveReached, this.env.CF_VERSION_METADATA?.timestamp);
+      // Expected on a cold start: the Worker tries the other pool and logs one line for the whole request.
+      if (err instanceof ReadyBudgetExceededError) return response;
+      // initialize() already warns about a build mismatch.
+      if (!(err instanceof BuildMismatchError)) console.error(`[worker] ${what}:`, err);
+      return finish(response);
     };
 
     // Handle restart endpoint
@@ -326,48 +348,19 @@ export class AccountGoApiContainer extends Container<Env> {
     if (!shouldSkipPortsReady(this.container.running, this.restored)) {
       try {
         const readyStarted = Date.now();
-        await this.ensurePortsReady();
+        await awaitWithinBudget(this.ensurePortsReady(), readyDeadline);
         readyTiming.readyMs += Date.now() - readyStarted;
       } catch (err) {
-        console.error("[worker] Container startup timed out or failed:", err);
-        return finish(
-          serviceUnavailable(
-            startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp }),
-            "Service is starting up, please retry in a few seconds",
-            5
-          )
-        );
+        return failed(err, "Container startup timed out or failed");
       }
     }
 
     // 2. Build check (single-flight across concurrent requests)
     if (!this.restored) {
       try {
-        await this.ensureInitialized(readyTiming);
-      } catch (prepErr: unknown) {
-        if (prepErr instanceof BuildMismatchError) {
-          return finish(serviceUnavailable("SERVICE_UPDATING", prepErr.message, 5));
-        }
-
-        if (prepErr instanceof ContainerConfigError) {
-          console.error(`[worker] ${prepErr.message}`);
-          return finish(
-            serviceUnavailable(
-              "SERVICE_MISCONFIGURED",
-              "Service is not configured, please try again later",
-              60
-            )
-          );
-        }
-
-        console.error("[worker] Container initialization failed:", prepErr);
-        return finish(
-          serviceUnavailable(
-            startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp }),
-            "Service is starting up, please retry in a few seconds",
-            5
-          )
-        );
+        await awaitWithinBudget(this.ensureInitialized(readyTiming), readyDeadline);
+      } catch (err) {
+        return failed(err, "Container initialization failed");
       }
     }
 
@@ -376,10 +369,12 @@ export class AccountGoApiContainer extends Container<Env> {
     cleanHeaders.delete("x-container-name");
     cleanHeaders.delete("x-internal-key");
     cleanHeaders.delete("x-restart-container");
+    cleanHeaders.delete(READY_BUDGET_HEADER);
 
     const httpUrl = request.url.replace(/^https:/i, "http:");
     const maxBytes = maxRequestBodyBytesForRoute(url.pathname, request.method);
 
+    const reach: RequestReach = { mayHaveReached: false };
     try {
       // Buffered so a retry resends the same bytes.
       const buffered = await bufferRequest(httpUrl, request, cleanHeaders, { maxBytes });
@@ -389,6 +384,8 @@ export class AccountGoApiContainer extends Container<Env> {
         method: request.method,
         requireRestored: true,
         readyTiming,
+        reach,
+        readyDeadline,
         attempts: CONTAINER_RETRY_ATTEMPTS,
         baseDelayMs: CONTAINER_RETRY_BASE_DELAY_MS,
         sleep,
@@ -402,30 +399,8 @@ export class AccountGoApiContainer extends Container<Env> {
       return finish(containerRes, [{ name: "container", dur: containerMs }]);
     } catch (err) {
       // Never rethrow: uncaught DO exceptions become Issues "failed invocation" with no Retry-After.
-      console.error(
-        `[worker] Proxy failed method=${request.method} path=${scrubbedRoute}: ${errorText(err)}`
-      );
-      if (err instanceof PayloadTooLargeError) {
-        return finish(payloadTooLargeResponse(err));
-      }
-      if (err instanceof ContainerUnavailableError) {
-        return finish(unavailableResponse(err, this.env.CF_VERSION_METADATA?.timestamp));
-      }
-      if (err instanceof BuildMismatchError) {
-        return finish(serviceUnavailable("SERVICE_UPDATING", err.message, 5));
-      }
-      this.invalidate("proxy failed");
-      return finish(
-        serviceUnavailable(
-          isTransientContainerError(err)
-            ? startupCode({ versionTimestamp: this.env.CF_VERSION_METADATA?.timestamp })
-            : "SERVICE_INTERRUPTED",
-          isTransientContainerError(err)
-            ? "Service is starting up, please retry in a few seconds"
-            : "Upstream container error, please retry",
-          5
-        )
-      );
+      if (shouldInvalidateAfter(err)) this.invalidate("proxy failed");
+      return failed(err, `Proxy failed method=${request.method} path=${scrubbedRoute}`, reach.mayHaveReached);
     }
   }
 }
@@ -507,7 +482,7 @@ async function verifyTurnstile(
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return stripInternalResponseHeaders(await handleWorkerFetch(request, env, ctx));
+    return stripInternalResponseHeaders(await handleWorkerFetch(withoutReadyBudgetHeader(request), env, ctx));
   },
 };
 
@@ -531,7 +506,9 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
     let token: string | null = request.headers.get("cf-turnstile-response");
 
     try {
-      bodyText = await request.text();
+      const read = await readTurnstileAuthBody(request);
+      if (!read.ok) return read.response;
+      bodyText = read.bodyText;
       if (bodyText) {
         const parsed = JSON.parse(bodyText);
         if (parsed && typeof parsed["cf-turnstile-response"] === "string") {
