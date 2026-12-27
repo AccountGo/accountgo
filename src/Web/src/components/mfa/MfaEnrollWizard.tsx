@@ -32,6 +32,8 @@ interface MfaEnrollWizardProps {
   onSuccess?: (authResponse: AuthResponse) => void | Promise<void>;
   onComplete?: () => void;
   onCancel?: () => void;
+  /** Profile enrollment: an existing sign-in method must be confirmed before this wizard can continue. */
+  onStepUpRequired?: () => void;
 }
 
 export const MfaEnrollWizard: React.FC<MfaEnrollWizardProps> = ({
@@ -41,6 +43,7 @@ export const MfaEnrollWizard: React.FC<MfaEnrollWizardProps> = ({
   onSuccess,
   onComplete,
   onCancel,
+  onStepUpRequired,
 }) => {
   const methods = useMemo<MfaEnrollMethod[]>(() => {
     const requested = allowedMethods?.length
@@ -89,6 +92,14 @@ export const MfaEnrollWizard: React.FC<MfaEnrollWizardProps> = ({
     throw new Error('Missing authentication for MFA enrollment.');
   };
 
+  const stepUpRequired = async (res: Response) => {
+    if (enrollToken || !onStepUpRequired || res.status !== 403) return false;
+    const err = await res.clone().json().catch(() => null);
+    if (err?.code !== 'mfa_step_up_required') return false;
+    onStepUpRequired();
+    return true;
+  };
+
   // Load TOTP key and URI when TOTP is an allowed method
   useEffect(() => {
     if (!totpAllowed) {
@@ -104,6 +115,11 @@ export const MfaEnrollWizard: React.FC<MfaEnrollWizardProps> = ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
         });
+
+        if (await stepUpRequired(res)) {
+          if (mounted) setIsLoading(false);
+          return;
+        }
 
         if (!res.ok) {
           const err = await res.json().catch(() => null);
@@ -172,6 +188,10 @@ export const MfaEnrollWizard: React.FC<MfaEnrollWizardProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: confirmCode.trim() }),
       });
+
+      if (await stepUpRequired(res)) {
+        return;
+      }
 
       const data: TotpConfirmResponse = await res.json().catch(() => null);
 

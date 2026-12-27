@@ -29,6 +29,7 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Changed
 
+- Adding a sign-in method now asks you to confirm an existing one.
 - Signing in with a passkey or an authenticator code is faster: the passkey prompt opens straight away and you reach your workspace with fewer steps.
 - The GitHub README links to a walkthrough showing an invoice and payment in the ledger and trial balance.
 - The GitHub README now introduces the accounting workspace and offers a concise local setup prompt.
