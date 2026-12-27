@@ -51,7 +51,7 @@ namespace Api.Service
                     : (_report.CurrencyCode is "USD" or "CAD" ? PageSizes.Letter : PageSizes.A4));
                 page.Margin(36);
                 page.PageColor(Colors.White);
-                page.DefaultTextStyle(style => style.FontFamily(Fonts.Lato).FontSize(9).FontColor(Ink));
+                page.DefaultTextStyle(style => style.FontFamily("Lato").FontSize(9).FontColor(Ink));
 
                 page.Header().Element(ComposeHeader);
                 page.Content().Element(ComposeContent);
