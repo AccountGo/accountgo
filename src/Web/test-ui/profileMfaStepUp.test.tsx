@@ -3,11 +3,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Profile } from '../src/pages/Profile';
 
-const { authFetch, completeStepUp, refreshUser, createPasskeyCredential } = vi.hoisted(() => ({
+const { authFetch, completeStepUp, refreshUser, createPasskeyCredential, getPasskeyAssertion } = vi.hoisted(() => ({
   authFetch: vi.fn(),
   completeStepUp: vi.fn(),
   refreshUser: vi.fn(),
   createPasskeyCredential: vi.fn(),
+  getPasskeyAssertion: vi.fn(),
 }));
 
 vi.mock('../src/auth/AuthContext', () => ({
@@ -30,7 +31,7 @@ vi.mock('../src/auth/AuthContext', () => ({
 vi.mock('../src/lib/webauthn', () => ({
   isWebAuthnSupported: () => true,
   createPasskeyCredential,
-  getPasskeyAssertion: vi.fn(),
+  getPasskeyAssertion,
 }));
 
 vi.mock('react-router-dom', async () => {
@@ -146,7 +147,8 @@ describe('Profile adding a sign-in method', () => {
     expect(optionCalls).toBe(2);
   });
 
-  it('asks to confirm an existing method before authenticator enrollment, then continues', async () => {
+  it('asks a passkey-only user to confirm with the passkey before authenticator enrollment, then continues', async () => {
+    getPasskeyAssertion.mockResolvedValue({ id: 'assertion' });
     let beginCalls = 0;
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/auth/sessions') return json(200, []);
@@ -170,8 +172,9 @@ describe('Profile adding a sign-in method', () => {
           ? stepUpRequired()
           : json(200, { sharedKey: 'abcd efgh', otpauthUrl: 'otpauth://totp/AccountGo:pat' });
       }
-      if (url === '/api/auth/mfa/step-up/totp') {
-        expect(JSON.parse(String(init?.body))).toEqual({ code: '654321' });
+      if (url === '/api/auth/mfa/step-up/webauthn/options') return json(200, { challenge: 'step-up' });
+      if (url === '/api/auth/mfa/step-up/webauthn/complete') {
+        expect(JSON.parse(String(init?.body))).toEqual({ assertion: { id: 'assertion' } });
         return json(200, { accessToken: 'stepped-up' });
       }
       return json(404, {});
@@ -184,7 +187,7 @@ describe('Profile adding a sign-in method', () => {
     expect(screen.queryByText(/Failed to initiate authenticator enrollment/)).toBeNull();
     expect(screen.queryByText('Unable to setup authenticator.')).toBeNull();
 
-    await confirmStepUp();
+    fireEvent.click(screen.getByRole('button', { name: 'Verify with Passkey / Security Key' }));
 
     expect(await screen.findByDisplayValue('abcd efgh')).toBeTruthy();
     expect(completeStepUp).toHaveBeenCalledWith('stepped-up');
