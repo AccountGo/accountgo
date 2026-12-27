@@ -6,5 +6,5 @@
     // them directly here to keep the standard test type-check (tsc -p tsconfig.email-tests.json) green.
     "types": ["vite/client"]
   },
-  "include": ["test-ui/**/*.test.tsx", "vitest.email.config.ts", "src/vite-env.d.ts"]
+  "include": ["test-ui/**/*.test.tsx", "test-ui/setup.ts", "vitest.email.config.ts", "src/vite-env.d.ts"]
 }
