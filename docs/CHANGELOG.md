@@ -72,6 +72,8 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 - Sign-in endpoints now reject oversized requests on Cloudflare deployments.
 - Assistant workspace queries now replace customer, vendor, bank account, and person names with per-session pseudonyms and mask contacts, addresses, tax identifiers, and free-text notes before sending data to the AI model, restoring authorized names only in the browser.
 
+- Creating or updating a sales invoice through the API can no longer set its credited or written-off amount directly.
+- Removed a third-party mapping library with known denial-of-service vulnerabilities (CVE-2026-32933, CVE-2026-128081 and CVE-2026-128082).
 - Updated ASP.NET Core and .NET libraries to fix denial-of-service vulnerabilities (CVE-2026-133292, CVE-2026-136581 and CVE-2026-128145).
 
 ### Self-hosting

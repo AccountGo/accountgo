@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
-using AutoMapper;
 using Core.Data;
 using Core.Domain;
 using Core.Domain.Donations;
@@ -29,7 +28,7 @@ namespace AccountGo.ServicesTests
             donors.Setup(repository => repository.GetById(2)).Returns(new Donor { Id = 2 });
             accounts.Setup(repository => repository.GetById(9)).Returns(new Account { Id = 9, AccountCode = "41001" });
             service = new DonationsService(
-                Mock.Of<IMapper>(), NullLogger<DonationsService>.Instance,
+                NullLogger<DonationsService>.Instance,
                 donations.Object, lines.Object, sequences.Object,
                 Mock.Of<IRepository<GeneralLedgerSetting>>(), Mock.Of<IRepository<PaymentTerm>>(),
                 Mock.Of<IRepository<Bank>>(), donors.Object, accounts.Object);

@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using System.Linq;
-using AutoMapper;
 using Core.Data;
 using Core.Domain;
 using Core.Domain.Auditing;
@@ -46,7 +45,6 @@ public class SubscriptionPlanTests
             Mock.Of<IRepository<SalesInvoiceLine>>(),
             Mock.Of<IRepository<PurchaseInvoiceLine>>(),
             Mock.Of<ISecurityRepository>(),
-            Mock.Of<IMapper>(),
             new CommunityPlanCatalog(),
             _companyRepo.Object,
             tenant.Object);

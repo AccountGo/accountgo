@@ -19,7 +19,6 @@ using System;
 using System.Collections.Generic;
 using Core.Domain.TaxSystem;
 using Microsoft.Extensions.Logging;
-using AutoMapper;
 using Core.Domain.Error;
 using System.Threading.Tasks;
 using System.Globalization;
@@ -34,7 +33,6 @@ namespace Services.Sales
         private readonly IInventoryService _inventoryService;
         private readonly IStockService _stockService;
 
-        private readonly IMapper _mapper;
         private readonly ILogger<SalesService> _logger;
 
         private readonly IRepository<SalesOrderHeader> _salesOrderRepo;
@@ -83,7 +81,6 @@ namespace Services.Sales
             IRepository<CustomerContact> customerContactRepo,
             IRepository<VendorContact> vendorContactRepo,
             ILogger<SalesService> logger,
-            IMapper mapper,
             IRepository<DocumentNumberSeries> documentNumberSeriesRepo,
             IRepository<FinancialYear> fiscalYearRepo,
             IRepository<CompanySetting> companySettingRepo,
@@ -117,7 +114,6 @@ namespace Services.Sales
             _fiscalYearRepo = fiscalYearRepo;
             _companySettingRepo = companySettingRepo;
             _logger = logger;
-            _mapper = mapper;
         }
 
         public void AddSalesOrder(SalesOrderHeader salesOrder, bool toSave)
@@ -1042,7 +1038,7 @@ namespace Services.Sales
 
             if (!salesInvoiceDto.FromSalesOrderId.HasValue)
             {
-                salesOrder = _mapper.Map<Core.Domain.Sales.SalesOrderHeader>(salesInvoiceDto);
+                salesOrder = SalesInvoiceMapping.ToSalesOrder(salesInvoiceDto);
             }
             else
             {
@@ -1056,7 +1052,8 @@ namespace Services.Sales
                 }
             }
 
-            salesInvoice = _mapper.Map<Core.Domain.Sales.SalesInvoiceHeader>(salesInvoiceDto);
+            salesInvoice = new Core.Domain.Sales.SalesInvoiceHeader();
+            SalesInvoiceMapping.Apply(salesInvoiceDto, salesInvoice);
             salesInvoice.Status = Core.Domain.SalesInvoiceStatus.Draft;
             salesInvoice.No = InvoiceNumber.ForSave(null, null, exists: false, salesInvoiceDto.No);
 
@@ -1097,11 +1094,8 @@ namespace Services.Sales
                 return Result<Dto.Sales.SalesInvoice>.Failure(Error.ValidationError(ex.Message));
             }
 
-            var currentNo = salesInvoice.No;
-            var currentStatus = salesInvoice.Status;
-            _mapper.Map<Dto.Sales.SalesInvoice, Core.Domain.Sales.SalesInvoiceHeader>(salesInvoiceDto, salesInvoice);
-            salesInvoice.No = InvoiceNumber.ForSave(currentNo, currentStatus, exists: true, salesInvoiceDto.No);
-            salesInvoice.Status = currentStatus;
+            SalesInvoiceMapping.Apply(salesInvoiceDto, salesInvoice);
+            salesInvoice.No = InvoiceNumber.ForSave(salesInvoice.No, salesInvoice.Status, exists: true, salesInvoiceDto.No);
 
             int existingOrderLineId = salesInvoice.SalesInvoiceLines.FirstOrDefault()!.SalesOrderLineId ??= 0;
             foreach (var invoiceLine in salesInvoice.SalesInvoiceLines!)

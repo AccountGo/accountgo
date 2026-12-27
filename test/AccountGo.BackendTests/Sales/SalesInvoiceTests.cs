@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using Api.Data;
 using Api.Tenancy;
-using AutoMapper;
 using Core.Data;
 using Core.Domain;
 using Core.Domain.Financials;
@@ -490,7 +489,6 @@ public class SalesInvoiceTests
             Mock.Of<IRepository<CustomerContact>>(),
             Mock.Of<IRepository<VendorContact>>(),
             NullLogger<SalesService>.Instance,
-            Mock.Of<IMapper>(),
             Mock.Of<IRepository<DocumentNumberSeries>>(),
             Mock.Of<IRepository<FinancialYear>>(),
             Mock.Of<IRepository<CompanySetting>>());
@@ -526,7 +524,6 @@ public class SalesInvoiceTests
             new EfRepository<CustomerContact>(NullLogger<CustomerContact>.Instance, db),
             new EfRepository<VendorContact>(NullLogger<VendorContact>.Instance, db),
             NullLogger<SalesService>.Instance,
-            Mock.Of<IMapper>(),
             new EfRepository<DocumentNumberSeries>(NullLogger<DocumentNumberSeries>.Instance, db),
             new EfRepository<FinancialYear>(NullLogger<FinancialYear>.Instance, db),
             new EfRepository<CompanySetting>(NullLogger<CompanySetting>.Instance, db));

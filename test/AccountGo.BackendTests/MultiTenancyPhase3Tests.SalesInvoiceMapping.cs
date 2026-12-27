@@ -86,6 +86,25 @@ namespace AccountGo.BackendTests
             });
         }
 
+        [Fact]
+        public async Task CreateAndUpdate_IgnoreAmountsThatOnlyCreditsAndWriteOffsMaySet()
+        {
+            var request = await NewInvoice();
+            (request.CreditedAmount, request.WrittenOffAmount, request.Version) = (40m, 5m, 99);
+            var created = await Post("CreateSalesInvoice", request);
+            Assert.Equal(created.Amount, created.BalanceDue);
+
+            (created.CreditedAmount, created.WrittenOffAmount, created.Version) = (60m, 7m, 12);
+            var updated = await Post("UpdateSalesInvoice", created);
+            Assert.Equal(updated.Amount, updated.BalanceDue);
+
+            WithDb(db =>
+            {
+                var invoice = db.SalesInvoiceHeaders.Single(i => i.Id == created.Id);
+                Assert.Equal((0m, 0m, 0L), (invoice.CreditedAmount, invoice.WrittenOffAmount, invoice.Version));
+            });
+        }
+
         private async Task<Dto.Sales.SalesInvoice> FullRequest()
         {
             var request = await NewTaxInvoice();
