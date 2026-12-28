@@ -198,6 +198,16 @@ namespace Core.Domain.Sales
                 throw new InvalidOperationException("Issued invoices can't be edited. Void it and issue a new one.");
         }
 
+        /// <summary>
+        /// Refuses an edit that names a line this invoice doesn't have, for example one someone else removed meanwhile.
+        /// Id 0 is a new line.
+        /// </summary>
+        public void EnsureHasLines(System.Collections.Generic.IEnumerable<int> lineIds)
+        {
+            if (lineIds.Any(id => id != 0 && SalesInvoiceLines.All(line => line.Id != id)))
+                throw new InvalidOperationException("A line in this edit is no longer on the invoice. Reload the invoice and try again.");
+        }
+
         public void EnsureCanBeVoided()
         {
             if (Status == SalesInvoiceStatus.Draft)

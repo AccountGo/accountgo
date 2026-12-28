@@ -45,6 +45,10 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Fixed
 
+- "Save & issue" works again when you edit a draft invoice, and adding lines to a saved draft no longer fails.
+
+- If someone else removed a line from an invoice while you were editing it, saving now asks you to reload instead of silently leaving your line out.
+
 - Search engines can read the app homepage's existing instruction to keep it out of search results.
 
 - The assistant now reads attached screenshots and PDFs in column order, keeps code and JSON intact, and answers questions about any document instead of treating every attachment as a bill.
