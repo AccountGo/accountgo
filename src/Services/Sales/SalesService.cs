@@ -1074,10 +1074,7 @@ namespace Services.Sales
 
         public Result<Dto.Sales.SalesInvoice> UpdateSalesInvoice(Dto.Sales.SalesInvoice salesInvoiceDto)
         {
-            Core.Domain.Sales.SalesInvoiceHeader? salesInvoice = null;
-            Core.Domain.Sales.SalesOrderHeader? salesOrder = null;
-
-            salesInvoice = GetSalesInvoiceById(salesInvoiceDto.Id);
+            var salesInvoice = GetSalesInvoiceById(salesInvoiceDto.Id);
 
             if (salesInvoice is null)
             {
@@ -1088,6 +1085,9 @@ namespace Services.Sales
             try
             {
                 salesInvoice.EnsureEditable();
+                if (salesInvoiceDto.SalesInvoiceLines is not { Count: > 0 } lines)
+                    return Result<Dto.Sales.SalesInvoice>.Failure(Error.ValidationError("An invoice needs at least one line."));
+                salesInvoice.EnsureHasLines(lines.Select(line => line.Id));
             }
             catch (InvalidOperationException ex)
             {
@@ -1097,34 +1097,7 @@ namespace Services.Sales
             SalesInvoiceMapping.Apply(salesInvoiceDto, salesInvoice);
             salesInvoice.No = InvoiceNumber.ForSave(salesInvoice.No, salesInvoice.Status, exists: true, salesInvoiceDto.No);
 
-            int existingOrderLineId = salesInvoice.SalesInvoiceLines.FirstOrDefault()!.SalesOrderLineId ??= 0;
-            foreach (var invoiceLine in salesInvoice.SalesInvoiceLines!)
-            {
-                salesOrder = GetSalesOrderLineById(invoiceLine!.SalesOrderLineId ??= 0)!.SalesOrderHeader!;
-
-                if (invoiceLine.Id == 0)
-                {
-                    // use the last value of existingLine
-                    salesOrder = GetSalesOrderLineById(existingOrderLineId)!.SalesOrderHeader!;
-                    salesOrder.SalesOrderLines.Add(invoiceLine.SalesOrderLine!);
-                }
-                else
-                {
-                    // TODO: Udpate Existing SalesOrderLine with SalesInvoiceLine.
-                    invoiceLine.SalesOrderLine = GetSalesOrderLineById(invoiceLine.SalesOrderLineId.GetValueOrDefault());
-                }
-            }
-
-            var deleted = (from line in salesInvoice.SalesInvoiceLines
-                           where !salesInvoiceDto.SalesInvoiceLines!.Any(x => x.Id == line.Id)
-                           select line).ToList();
-
-            foreach (var line in deleted)
-            {
-                salesInvoice.SalesInvoiceLines.Remove(line);
-            }
-
-            SaveSalesInvoice(salesInvoice, salesOrder);
+            SaveSalesInvoice(salesInvoice, salesOrder: null);
 
             return Result<Dto.Sales.SalesInvoice>.Success(null);
         }
@@ -1155,8 +1128,13 @@ namespace Services.Sales
 
         public void SaveSalesInvoice(SalesInvoiceHeader salesInvoice, SalesOrderHeader? salesOrder, bool preserveTaxAmounts = false)
         {
+            // The stored state decides: a caller that issues a draft has already changed the status on this object.
             if (salesInvoice.Id != 0)
-                salesInvoice.EnsureEditable();
+            {
+                _salesInvoiceRepo.TableNoTracking.Where(stored => stored.Id == salesInvoice.Id)
+                    .Select(stored => new SalesInvoiceHeader { Status = stored.Status, GeneralLedgerHeaderId = stored.GeneralLedgerHeaderId })
+                    .FirstOrDefault()?.EnsureEditable();
+            }
 
             // Checked before anything is written, so a blocked invoice leaves no sales order behind.
             var isNewInvoice = salesInvoice.Id == 0;
@@ -1175,6 +1153,9 @@ namespace Services.Sales
                 if (!preserveTaxAmounts)
                     line.TaxAmount = Core.Domain.Purchases.PurchaseInvoiceLine.TaxOf(line.Subtotal, tax?.Rate);
             }
+
+            if (!isNewInvoice)
+                salesOrder = PutAddedLinesOnSalesOrder(salesInvoice);
 
             // This method should be in a single transaction. when one fails, roll back all changes.
             try
@@ -1215,15 +1196,50 @@ namespace Services.Sales
             }
         }
 
+        /// <summary>
+        /// Gives each line added to a saved invoice an order line on the sales order behind that invoice, and returns the
+        /// order. Returns null when no line was added or the invoice has no order; its lines then have no order line either.
+        /// </summary>
+        private SalesOrderHeader? PutAddedLinesOnSalesOrder(SalesInvoiceHeader salesInvoice)
+        {
+            var added = salesInvoice.SalesInvoiceLines.Where(line => line.SalesOrderLineId.GetValueOrDefault() == 0).ToList();
+            if (added.Count == 0)
+                return null;
+
+            // Asks the database, not the lines in memory: the edit may have dropped every line that pointed to the order.
+            var salesOrder = _salesOrderRepo.GetAllIncluding(order => order.SalesOrderLines)
+                .Where(order => order.SalesOrderLines.Any(line =>
+                    line.SalesInvoiceLines.Any(invoiceLine => invoiceLine.SalesInvoiceHeaderId == salesInvoice.Id)))
+                .OrderBy(order => order.Id)
+                .FirstOrDefault();
+
+            foreach (var line in added)
+            {
+                line.SalesOrderLineId = null;
+                line.SalesOrderLine = salesOrder == null ? null : new SalesOrderLine
+                {
+                    ItemId = line.ItemId,
+                    MeasurementId = line.MeasurementId,
+                    Quantity = line.Quantity,
+                    Amount = line.Amount,
+                    Discount = line.Discount,
+                    ModifiedBy = line.ModifiedBy
+                };
+                if (line.SalesOrderLine != null)
+                    salesOrder!.SalesOrderLines.Add(line.SalesOrderLine);
+            }
+            return salesOrder;
+        }
+
         private void UpdateSalesOrderStatus(SalesInvoiceHeader salesInvoice, SalesOrderHeader? salesOrder)
         {
             // update the sales order status
             if (salesOrder == null)
             {
-                // get the first order line
-                salesOrder =
-                    GetSalesOrderLineById(salesInvoice.SalesInvoiceLines.FirstOrDefault()!.SalesOrderLineId.GetValueOrDefault())!
-                        .SalesOrderHeader!;
+                var orderLineId = salesInvoice.SalesInvoiceLines.Select(line => line.SalesOrderLineId).FirstOrDefault(id => id > 0);
+                salesOrder = orderLineId.HasValue ? GetSalesOrderLineById(orderLineId.Value)?.SalesOrderHeader : null;
+                if (salesOrder == null)
+                    return;
             }
             // if all orderline has no remaining qty to invoice, set the status to fullyinvoice
             bool hasRemainingQtyToInvoice = false;

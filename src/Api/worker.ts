@@ -26,11 +26,13 @@ import {
 } from "./container-shared";
 import { shouldSkipPortsReady, type ReadyTiming } from "./ports-ready";
 import {
+  HEALTH_READY_BUDGET_MS,
   READY_BUDGET_HEADER,
   ReadyBudgetExceededError,
   SingleFlight,
   awaitWithinBudget,
   readyDeadlineFromHeader,
+  withReadyBudget,
   withoutReadyBudgetHeader,
 } from "./ready-budget";
 import {
@@ -50,7 +52,12 @@ import {
   type RequestReach,
 } from "./container-proxy";
 import { constantTimeEqual } from "./constant-time";
-import { routePublicAuthRequest } from "./auth-pool-fallback";
+import {
+  StartingPool,
+  canUseFreePoolFallback,
+  routeFreePoolRequest,
+  routePublicAuthRequest,
+} from "./auth-pool-fallback";
 import { RuntimeFlags, TIERED_CAPACITY_FLAG_KEY, AUTH_CAPACITY_FLAG_KEY } from "./runtime-flags";
 import {
   isServerTimingEnabled,
@@ -411,6 +418,8 @@ const runtimeFlags = new RuntimeFlags();
 const capacityRouter = new CapacityRouter();
 /** Per-isolate throttle (60 s) for non-blocking paid-pool warm-up pings from capabilities requests. */
 const captureWarmupThrottle = new WarmupThrottle(60_000);
+/** Whether the V1 container was still starting a moment ago (per isolate). */
+const v1StartingPool = new StartingPool();
 let loggedContainerName = false;
 
 interface TurnstileVerifyResponse {
@@ -644,6 +653,10 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
     });
   }
 
+  if (!isAdminRequest && url.pathname === "/health") {
+    request = withReadyBudget(request, HEALTH_READY_BUDGET_MS);
+  }
+
   // The FLAGS KV value (runtime switch, no deploy) wins over the deployed TIERED_CAPACITY_ENABLED var.
   const useV2 = await runtimeFlags.isEnabled(
     env.FLAGS,
@@ -661,8 +674,21 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
       ? parseCapacityPool(request.headers.get(CAPACITY_POOL_HEADER)) ?? "free"
       : capacityRouter.poolFor(slug);
     if (pool === "free") {
-      const v1 = env.CONTAINER.get(env.CONTAINER.idFromName(containerName), { locationHint: "enam" });
-      const response = await v1.fetch(request);
+      const getV1Stub = () => env.CONTAINER.get(env.CONTAINER.idFromName(containerName), { locationHint: "enam" });
+      const containerV2 = env.CONTAINER_V2;
+      const response =
+        containerV2 && !isAdminRequest && canUseFreePoolFallback(request, url)
+          ? await routeFreePoolRequest({
+              request,
+              url,
+              getV1Stub,
+              getV2Stub: () => {
+                const name = resolvePoolContainerName("paid", env.CF_VERSION_METADATA?.id || "dev");
+                return containerV2.get(containerV2.idFromName(name), { locationHint: "enam" });
+              },
+              v1: v1StartingPool,
+            })
+          : await getV1Stub().fetch(request);
       const hint = parseCapacityPool(response.headers.get(CAPACITY_HINT_HEADER));
       if (hint) capacityRouter.remember(slug, hint);
       return response;

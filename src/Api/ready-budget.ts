@@ -12,6 +12,10 @@ export const READY_BUDGET_MAX_MS = 90_000;
 export const AUTH_POOL_ATTEMPT_BUDGET_MS = 4_000;
 export const AUTH_FALLBACK_DEADLINE_MS = 90_000;
 export const AUTH_FALLBACK_MIN_ROUND_MS = 1_000;
+/** Enough for a running container's build check; one that is starting needs far longer. */
+export const FREE_POOL_FIRST_BUDGET_MS = 2_000;
+/** /health answers "starting" after this long instead of leaving the caller waiting for the whole start-up. */
+export const HEALTH_READY_BUDGET_MS = 30_000;
 
 /** Budget ran out before the user's request was dispatched. Message avoids transient-error match words. */
 export class ReadyBudgetExceededError extends Error {
@@ -41,6 +45,12 @@ export function withoutReadyBudgetHeader(request: Request): Request {
   if (!request.headers.has(READY_BUDGET_HEADER)) return request;
   const headers = new Headers(request.headers);
   headers.delete(READY_BUDGET_HEADER);
+  return new Request(request, { headers });
+}
+
+export function withReadyBudget(request: Request, budgetMs: number): Request {
+  const headers = new Headers(request.headers);
+  headers.set(READY_BUDGET_HEADER, String(budgetMs));
   return new Request(request, { headers });
 }
 

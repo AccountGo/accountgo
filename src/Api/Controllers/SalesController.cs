@@ -2020,6 +2020,13 @@ namespace Api.Controllers
                     salesInvoice = _salesService.GetSalesInvoiceById(salesInvoiceDto.Id);
 
                     salesInvoice!.EnsureEditable();
+                    salesInvoice.EnsureHasLines(salesInvoiceDto.SalesInvoiceLines!.Select(l => l.Id));
+
+                    var items = _inventoryService.GetAllItems().ToList();
+                    var defaultMeasurement = new Lazy<int>(DefaultMeasurementId);
+                    // Can add the workspace's general item, which saves; so it runs before the invoice is changed.
+                    foreach (var line in salesInvoiceDto.SalesInvoiceLines!.Where(l => l.ItemId.GetValueOrDefault() == 0))
+                        ResolveFreeTextItem(items, line.ItemDescription);
 
                     // Before the status changes: whether the number may still change depends on the stored status.
                     salesInvoice.No = Core.Domain.Sales.InvoiceNumber.ForSave(salesInvoice.No, salesInvoice.Status, exists: true, salesInvoiceDto.No);
@@ -2044,9 +2051,6 @@ namespace Api.Controllers
                             : Core.Domain.SalesInvoiceStatus.Open;
                     }
 
-                    var items = _inventoryService.GetAllItems().ToList();
-                    var defaultMeasurement = new Lazy<int>(DefaultMeasurementId);
-
                     foreach (var line in salesInvoiceDto.SalesInvoiceLines!)
                     {
                         if (line.ItemId.HasValue && line.ItemId.Value > 0)
@@ -2054,7 +2058,8 @@ namespace Api.Controllers
                         if (line.MeasurementId.HasValue && line.MeasurementId.Value > 0)
                             _tenantGuard.EnsureOwned<Core.Domain.Items.Measurement>(line.MeasurementId.Value, nameof(line.MeasurementId));
 
-                        var existingLine = salesInvoice.SalesInvoiceLines.Where(id => id.Id == line.Id).FirstOrDefault();
+                        // Id 0 is a new line; matching it would find the previous new line and overwrite it.
+                        var existingLine = line.Id == 0 ? null : salesInvoice.SalesInvoiceLines.FirstOrDefault(l => l.Id == line.Id);
 
                         int lineItemId = line.ItemId.GetValueOrDefault();
                         int lineMeasurementId = line.MeasurementId.GetValueOrDefault();
@@ -2086,7 +2091,7 @@ namespace Api.Controllers
                         }
                         else
                         {
-                            //if you reach here, this line item is newly added to invoice. also, it has no SalesOrderLineId.
+                            // Newly added to the invoice. SaveSalesInvoice gives it a line on the invoice's sales order.
                             var salesInvoiceLine = new Core.Domain.Sales.SalesInvoiceLine();
                             salesInvoiceLine.Amount = line.Amount.GetValueOrDefault();
                             salesInvoiceLine.Discount = line.Discount.GetValueOrDefault();
@@ -2097,26 +2102,6 @@ namespace Api.Controllers
                             salesInvoiceLine.Description = Core.Domain.Sales.SalesInvoiceLine.DescriptionFor(line.ItemDescription, resolvedItem);
                             salesInvoiceLine.SalesAccountId = isFreeText ? line.SalesAccountId : null;
                             salesInvoice.SalesInvoiceLines.Add(salesInvoiceLine);
-
-                            // add a new order line.
-                            var salesOrderLine = new Core.Domain.Sales.SalesOrderLine();
-                            salesOrderLine.Amount = salesInvoiceLine.Amount;
-                            salesOrderLine.Discount = salesInvoiceLine.Discount;
-                            salesOrderLine.Quantity = salesInvoiceLine.Quantity;
-                            salesOrderLine.ItemId = salesInvoiceLine.ItemId;
-                            salesOrderLine.MeasurementId = salesInvoiceLine.MeasurementId;
-
-                            // you will retrieve salesorder one time.
-                            if (salesOrder == null)
-                            {
-                                salesOrder = _salesService.GetSalesOrderLineById(existingLine?.SalesOrderLine?.SalesOrderHeaderId ?? 0)?.SalesOrderHeader;
-                                if (salesOrder != null)
-                                {
-                                    salesOrder.SalesOrderLines.Add(salesOrderLine);
-                                }
-                            }
-
-                            salesInvoiceLine.SalesOrderLine = salesOrderLine; // map invoice line to newly added orderline
                         }
                     }
                 }
