@@ -49,6 +49,8 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 - If someone else removed a line from an invoice while you were editing it, saving now asks you to reload instead of silently leaving your line out.
 
+- The first page you open after a quiet period loads sooner.
+
 - Search engines can read the app homepage's existing instruction to keep it out of search results.
 
 - The assistant now reads attached screenshots and PDFs in column order, keeps code and JSON intact, and answers questions about any document instead of treating every attachment as a bill.
