@@ -75,6 +75,7 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Security
 
+- Setting up your authenticator app again now creates a new secret, so a lost phone's codes stop working once you confirm the new one. The old one keeps working until then.
 - Sign-in endpoints now reject oversized requests on Cloudflare deployments.
 - Assistant workspace queries now replace customer, vendor, bank account, and person names with per-session pseudonyms and mask contacts, addresses, tax identifiers, and free-text notes before sending data to the AI model, restoring authorized names only in the browser.
 
