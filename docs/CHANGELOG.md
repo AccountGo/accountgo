@@ -50,6 +50,7 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 - If someone else removed a line from an invoice while you were editing it, saving now asks you to reload instead of silently leaving your line out.
 
 - The first page you open after a quiet period loads sooner.
+- If the hosting platform stops the server while you are working, it starts again on its own instead of waiting for your next click.
 
 - Search engines can read the app homepage's existing instruction to keep it out of search results.
 
