@@ -58,6 +58,7 @@ import {
   routeFreePoolRequest,
   routePublicAuthRequest,
 } from "./auth-pool-fallback";
+import { ContainerInUse, isRolloutExit } from "./lost-container";
 import { RuntimeFlags, TIERED_CAPACITY_FLAG_KEY, AUTH_CAPACITY_FLAG_KEY } from "./runtime-flags";
 import {
   isServerTimingEnabled,
@@ -81,6 +82,8 @@ export { AccountGoApiContainerV2 };
 
 const CONTAINER_PORT = 8001;
 const PORT_READY_TIMEOUT_MS = 90_000;
+/** Idle sleep (not forever keep-warm); balances cost vs cold starts. */
+const SLEEP_AFTER_MINUTES = 15;
 /** Retries for transient container proxy/start races during cold start. */
 const CONTAINER_RETRY_ATTEMPTS = 4;
 const CONTAINER_RETRY_BASE_DELAY_MS = 750;
@@ -91,6 +94,7 @@ export class AccountGoApiContainer extends Container<Env> {
   private readonly portsReadyFlight = new SingleFlight<void>();
   private initPromise: Promise<void> | null = null;
   private loggedMismatch = false;
+  private readonly inUse: ContainerInUse;
 
   /** True only while the running container is the one the last build check passed against. */
   get restored(): boolean {
@@ -100,8 +104,12 @@ export class AccountGoApiContainer extends Container<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx as DurableObjectState, env);
     this.defaultPort = CONTAINER_PORT;
-    // Idle sleep (not forever keep-warm); 15m balances cost vs cold starts.
-    this.sleepAfter = "15m";
+    this.sleepAfter = `${SLEEP_AFTER_MINUTES}m`;
+    this.inUse = new ContainerInUse(
+      ctx.storage,
+      env.CF_VERSION_METADATA?.id ?? "dev",
+      SLEEP_AFTER_MINUTES * 60_000
+    );
     this.enableInternet = true;
     this.envVars = buildContainerEnvVars(
       this.env as unknown as Record<string, unknown>,
@@ -130,7 +138,35 @@ export class AccountGoApiContainer extends Container<Env> {
   override onError(error: unknown) {
     // A rollout exit arrives here, not in onStop.
     if (!this.container.running) this.invalidate(`container error: ${errorText(error)}`);
+    if (isRolloutExit(errorText(error))) this.saveInUse(this.inUse.clear());
     return super.onError(error);
+  }
+
+  override async onActivityExpired() {
+    await this.inUse.clear();
+    await super.onActivityExpired();
+  }
+
+  /**
+   * The library's alarm runs all the time the container does, and also when the object or the container has been
+   * lost, so this is where a lost container is noticed. The library has removed its alarm by then; starting the
+   * container sets a new one.
+   */
+  override async alarm(alarmProps?: AlarmInvocationInfo) {
+    await super.alarm(alarmProps);
+    if (this.ctx.container?.running) return;
+    try {
+      if (!(await this.inUse.claimRestart())) return;
+      console.warn("[worker] container lost while in use; starting it again");
+      await this.ensurePortsReady();
+      await this.ensureInitialized();
+    } catch (err) {
+      console.warn(`[worker] restart of a lost container failed: ${errorText(err)}`);
+    }
+  }
+
+  private saveInUse(work: Promise<void>): void {
+    this.ctx.waitUntil(work.catch((err) => console.warn(`[worker] in-use record not saved: ${errorText(err)}`)));
   }
 
   private invalidate(reason: string): void {
@@ -398,6 +434,7 @@ export class AccountGoApiContainer extends Container<Env> {
         sleep,
       });
       const containerMs = Date.now() - containerStarted;
+      this.saveInUse(this.inUse.renew());
 
       if (containerRes.status === 101) {
         return containerRes;
