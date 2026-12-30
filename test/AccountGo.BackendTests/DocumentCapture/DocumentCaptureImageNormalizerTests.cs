@@ -15,6 +15,25 @@ public sealed class DocumentCaptureImageNormalizerTests
 
     public DocumentCaptureImageNormalizerTests(ITestOutputHelper output) => _output = output;
 
+    /// <summary>Fine stripes must average out. A resampler without mipmaps skips pixels and turns them into bands.</summary>
+    [Fact]
+    public async Task Normalize_ShrinksFineDetailWithoutBands()
+    {
+        using var stripes = new SKBitmap(new SKImageInfo(5000, 64, SKColorType.Rgba8888, SKAlphaType.Opaque));
+        for (var y = 0; y < stripes.Height; y++)
+            for (var x = 0; x < stripes.Width; x++)
+                stripes.SetPixel(x, y, x % 2 == 0 ? SKColors.Black : SKColors.White);
+        using var image = SKImage.FromBitmap(stripes);
+        using var png = image.Encode(SKEncodedImageFormat.Png, 100);
+
+        var result = await DocumentCaptureImageNormalizer.NormalizeAsync(png.ToArray(), "image/png");
+
+        using var normalized = SKBitmap.Decode(result.Bytes);
+        Assert.Equal(DocumentCaptureImageLimits.MaxNormalizedDimension, normalized.Width);
+        var row = Enumerable.Range(8, normalized.Width - 16).Select(x => (int)normalized.GetPixel(x, normalized.Height / 2).Red).ToArray();
+        Assert.InRange(row.Max() - row.Min(), 0, 10);
+    }
+
     [Fact]
     public async Task NormalizeAsync_ProducesBoundedPngAndHashesOriginalAndStoredBytes()
     {
