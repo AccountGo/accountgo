@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Linq.Expressions;
 using Core.Data;
@@ -101,13 +102,13 @@ namespace AccountGo.ServicesTests
         }
 
         [Theory]
-        [InlineData(0)]
-        [InlineData(-1)]
-        [InlineData(1.001)]
-        public void CreateDonation_InvalidAmount_RejectsSave(double amount)
+        [InlineData("0")]
+        [InlineData("-1")]
+        [InlineData("1.001")]
+        public void CreateDonation_InvalidAmount_RejectsSave(string amount)
         {
             var input = ValidDonation();
-            input.Amount = (decimal)amount;
+            input.Amount = decimal.Parse(amount, CultureInfo.InvariantCulture);
 
             Assert.True(service.CreateDonationInvoice(input).IsFailure);
             donations.Verify(repository => repository.Insert(It.IsAny<DonationInvoiceHeader>()), Times.Never);
