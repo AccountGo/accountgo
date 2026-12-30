@@ -14,6 +14,7 @@ namespace AccountGo.CaptureWorker;
 internal sealed class OcrEngine(string modelDirectory, int threads, bool memoryArena) : IDisposable
 {
     private const int DetectionLongEdge = 960;
+    private static readonly SKSamplingOptions Sampling = new(SKFilterMode.Linear, SKMipmapMode.Nearest);
     private InferenceSession? _detection;
     private InferenceSession? _recognition;
     private readonly string[] _dictionary = LoadDictionary(modelDirectory);
@@ -95,7 +96,7 @@ internal sealed class OcrEngine(string modelDirectory, int threads, bool memoryA
         int ow = img.Width, oh = img.Height;
         var ratio = Math.Max(ow, oh) > DetectionLongEdge ? (float)DetectionLongEdge / Math.Max(ow, oh) : 1f;
         int w = Math.Max(32, (int)Math.Round(ow * ratio / 32) * 32), h = Math.Max(32, (int)Math.Round(oh * ratio / 32) * 32);
-        using var rs = img.Resize(new SKImageInfo(w, h, SKColorType.Rgba8888), SKFilterQuality.Medium) ?? throw new InvalidOperationException();
+        using var rs = img.Resize(new SKImageInfo(w, h, SKColorType.Rgba8888), Sampling) ?? throw new InvalidOperationException();
         var buf = new float[3 * h * w];
         float[] mean = { 0.485f, 0.456f, 0.406f }, std = { 0.229f, 0.224f, 0.225f };
         var px = rs.GetPixelSpan();
@@ -187,7 +188,7 @@ internal sealed class OcrEngine(string modelDirectory, int threads, bool memoryA
             {
                 using var c = Crop(img, boxes[idx[k]]);
                 int rw = Math.Max(1, Math.Min(W, (int)Math.Ceiling(H * (float)c.Width / c.Height)));
-                using var rs = c.Resize(new SKImageInfo(rw, H, SKColorType.Rgba8888), SKFilterQuality.Medium) ?? throw new InvalidOperationException();
+                using var rs = c.Resize(new SKImageInfo(rw, H, SKColorType.Rgba8888), Sampling) ?? throw new InvalidOperationException();
                 var px = rs.GetPixelSpan();
                 int baseK = k * 3 * H * W;
                 for (int y = 0; y < H; y++)
@@ -236,12 +237,11 @@ internal sealed class OcrEngine(string modelDirectory, int threads, bool memoryA
         try
         {
             using var canvas = new SKCanvas(crop);
-            using var paint = new SKPaint { FilterQuality = SKFilterQuality.Medium };
             canvas.Clear(SKColors.White);
             canvas.Translate(width / 2f, height / 2f);
             canvas.RotateRadians(-box.Angle);
             canvas.Translate(-box.Cx, -box.Cy);
-            canvas.DrawBitmap(image, 0, 0, paint);
+            canvas.DrawBitmap(image, 0, 0, Sampling);
             return crop;
         }
         catch

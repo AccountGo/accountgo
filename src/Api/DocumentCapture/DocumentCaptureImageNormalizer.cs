@@ -156,7 +156,7 @@ public static class DocumentCaptureImageNormalizer
         using (var canvas = new SKCanvas(opaque))
         {
             canvas.Clear(SKColors.White);
-            canvas.DrawImage(image, 0, 0);
+            canvas.DrawImage(image, 0, 0, SKSamplingOptions.Default);
             canvas.Flush();
         }
         using var jpegImage = SKImage.FromBitmap(opaque);
@@ -178,7 +178,8 @@ public static class DocumentCaptureImageNormalizer
         var scale = (double)DocumentCaptureImageLimits.MaxNormalizedDimension / Math.Max(source.Width, source.Height);
         var width = Math.Max(1, (int)Math.Round(source.Width * scale));
         var height = Math.Max(1, (int)Math.Round(source.Height * scale));
-        return source.Resize(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul), SKFilterQuality.High)
+        // Mipmaps keep small print readable when shrinking; a cubic resampler skips pixels.
+        return source.Resize(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Nearest))
             ?? throw new DocumentCaptureMediaException("DOCUMENT_NORMALIZATION_FAILED", "The image could not be resized.");
     }
 
@@ -227,7 +228,7 @@ public static class DocumentCaptureImageNormalizer
         canvas.Translate(width / 2f, height / 2f);
         canvas.RotateDegrees(degrees);
         canvas.Scale(flipX ? -1 : 1, flipY ? -1 : 1);
-        canvas.DrawBitmap(source, -source.Width / 2f, -source.Height / 2f);
+        canvas.DrawBitmap(source, -source.Width / 2f, -source.Height / 2f, SKSamplingOptions.Default);
         canvas.Flush();
         return result;
     }
