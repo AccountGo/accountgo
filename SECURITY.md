@@ -8,7 +8,7 @@ We provide security updates and patches for the following versions:
 
 | Version | Supported          | Runtime & Framework |
 | ------- | ------------------ | ------------------- |
-| 1.0.x   | :white_check_mark: | .NET 10 / React 19  |
+| 1.0.x   | :white_check_mark: | .NET 11 / React 19  |
 | < 1.0   | :x:                | Deprecated / Legacy |
 
 ## Authentication & Access Control

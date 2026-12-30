@@ -5,23 +5,23 @@ description: This skill should be used when a developer asks to "set up AccountG
 
 # AccountGo Local Development Setup
 
-Bootstrap, build, and run the AccountGo Community Edition (.NET 10 API + React 19 / Vite Web SPA + SQLite) on a local workstation.
+Bootstrap, build, and run the AccountGo Community Edition (.NET 11 API + React 19 / Vite Web SPA + SQLite) on a local workstation.
 
-## 1. Verify Prerequisites (Check `.NET 10 SDK` First)
+## 1. Verify Prerequisites (Check `.NET 11 SDK` First)
 
 Check required tools before cloning or building:
 
 ```bash
-dotnet --version   # .NET 10 SDK required (e.g. 10.0.x)
+dotnet --version   # .NET 11 SDK required (e.g. 11.0.x)
 git --version
 node --version     # Node.js 22.22.2+, 24.15.0+, or 26+
 pnpm --version     # pnpm 12
 openssl version
 ```
 
-If `dotnet` is missing or older than `.NET 10`:
-- On macOS (Homebrew): `brew install --cask dotnet-sdk` (or use Microsoft's `dotnet-install.sh --channel 10.0`).
-- On Linux/WSL: install the `.NET 10 SDK` via your distro package manager or Microsoft's `dotnet-install.sh --channel 10.0`.
+If `dotnet` is missing or older than `.NET 11`:
+- On macOS (Homebrew): `brew install --cask dotnet-sdk` (or use Microsoft's `dotnet-install.sh --channel 11.0`).
+- On Linux/WSL: install the `.NET 11 SDK` via your distro package manager or Microsoft's `dotnet-install.sh --channel 11.0`.
 - Stop and report any prerequisite that could not be installed before proceeding.
 
 ## 2. Clone Repository (If Not Already Cloned)

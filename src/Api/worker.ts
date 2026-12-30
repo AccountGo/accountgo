@@ -537,7 +537,7 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
 
   if (url.pathname === "/healthz" || url.pathname === "/readyz") {
     return new Response(
-      JSON.stringify({ status: "healthy", runtime: "cloudflare-container-dotnet10" }),
+      JSON.stringify({ status: "healthy", runtime: "cloudflare-container-dotnet11" }),
       {
         status: 200,
         headers: { "Content-Type": "application/json" },
