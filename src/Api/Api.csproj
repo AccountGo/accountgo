@@ -41,7 +41,6 @@
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.0.1" />
     <!-- Pinned: the sign-in libraries request 10.0.2, which has a known denial-of-service vulnerability. -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="11.0.1" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.5.0" />
   </ItemGroup>
   <ItemGroup>
