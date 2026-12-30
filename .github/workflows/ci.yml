@@ -42,7 +42,7 @@ jobs:
               - 'src/Core/**'
               - 'src/Dto/**'
               - 'src/Services/**'
-              - 'src/ServiceDefaults/**'
+              - 'src/src.ServiceDefaults/**'
               - 'src/MigrationService/**'
               - 'src/src.AppHost/**'
               - 'src/Api/**/*.cs'
@@ -113,6 +113,10 @@ jobs:
 
       - name: Build solution (warnings as errors)
         run: dotnet build accountgo.sln -c Release --no-incremental
+
+      # Not part of the solution build: it needs the Aspire CLI, which dnx downloads here.
+      - name: Build the Aspire host
+        run: dotnet build src/src.AppHost/src.AppHost.csproj -c Release
 
       - name: Backend tests
         run: dotnet test test/AccountGo.BackendTests/AccountGo.BackendTests.csproj -c Release --no-build

@@ -51,7 +51,7 @@ accountgo/
 │   ├── Dto/                    # Data Transfer Objects for API contracts
 │   ├── MigrationService/       # EF Core automated database migration runner
 │   ├── Services/               # Business logic, repositories, and domain services
-│   ├── src.AppHost/            # .NET Aspire local orchestration host
+│   ├── src.AppHost/            # .NET Aspire local orchestration host (needs the Aspire CLI: https://get.aspire.dev)
 │   ├── src.ServiceDefaults/    # Aspire telemetry, health checks, and service discovery
 │   └── Web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 SPA
 └── test/
