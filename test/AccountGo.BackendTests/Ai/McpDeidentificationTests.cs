@@ -326,6 +326,47 @@ public sealed class McpDeidentificationTests : IAsyncLifetime
         return text is not null ? JsonNode.Parse(text)! : result["structuredContent"]!;
     }
 
+    /// <summary>The 2026-07-28 protocol skips the handshake. Its calls must be masked and need a caller all the same.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ToolCall_OnTheHandshakeFreeProtocol_IsMaskedAndNeedsACaller(bool withCaller)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/mcp");
+        req.Headers.Add(Api.Middleware.TenantResolutionMiddleware.McpServerKeyHeaderName, TestAnterApiKey);
+        if (withCaller) req.Headers.Add(McpCallerAssertionService.HeaderName, MintAssertion("sess_modern"));
+        req.Headers.Add("MCP-Protocol-Version", "2026-07-28");
+        req.Headers.Add("Mcp-Method", "tools/call");
+        req.Headers.Add("Mcp-Name", "search_clients");
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        req.Content = new StringContent("""
+            {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_clients","arguments":{},"_meta":{
+              "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+              "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+              "io.modelcontextprotocol/clientCapabilities":{}}}}
+            """, Encoding.UTF8, "application/json");
+
+        using var res = await _client.SendAsync(req);
+        var raw = await res.Content.ReadAsStringAsync();
+
+        Assert.True(res.IsSuccessStatusCode, raw);
+        Assert.DoesNotContain(SentinelCustomerName, raw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(SentinelEmail, raw, StringComparison.OrdinalIgnoreCase);
+        if (withCaller) Assert.Matches("C-[0-9A-F]{8}", raw);
+        else Assert.Contains("\"isError\":true", raw);
+    }
+
+    /// <summary>Empty envelope fields cost the assistant tokens on every answer and tell it nothing.</summary>
+    [Fact]
+    public async Task ToolAnswers_LeaveOutEmptyFields()
+    {
+        var answer = (await CallMcpToolAsync("get_tax_rates")).AsObject();
+
+        Assert.True(answer.ContainsKey("data"));
+        Assert.DoesNotContain(answer, field => field.Value is null);
+    }
+
     [Fact]
     public async Task AllRegisteredMcpTools_AreCoveredByCentralCallToolFilter()
     {

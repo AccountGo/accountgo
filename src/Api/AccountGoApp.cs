@@ -377,6 +377,11 @@ public static class AccountGoApp
         builder.Services.AddScoped<DatabaseSeeder>();
 
         // Model Context Protocol (MCP) Server for AI Agent Integration
+        // Leave empty fields out of tool answers, so the assistant has less to read.
+        var mcpToolJson = new JsonSerializerOptions(ModelContextProtocol.McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
         builder.Services
             .AddMcpServer()
             .WithHttpTransport(options =>
@@ -393,12 +398,12 @@ public static class AccountGoApp
                     return await deidentifier.DeidentifyAsync(context.Params?.Name, result, cancellationToken);
                 });
             })
-            .WithTools<Api.Mcp.Tools.FinancialMcpTools>()
-            .WithTools<Api.Mcp.Tools.WorkspaceMcpTools>()
-            .WithTools<Api.Mcp.Tools.SalesMcpTools>()
-            .WithTools<Api.Mcp.Tools.PurchasingMcpTools>()
-            .WithTools<Api.Mcp.Tools.BankingMcpTools>()
-            .WithTools<Api.Mcp.Tools.ReviewMcpTools>();
+            .WithTools<Api.Mcp.Tools.FinancialMcpTools>(mcpToolJson)
+            .WithTools<Api.Mcp.Tools.WorkspaceMcpTools>(mcpToolJson)
+            .WithTools<Api.Mcp.Tools.SalesMcpTools>(mcpToolJson)
+            .WithTools<Api.Mcp.Tools.PurchasingMcpTools>(mcpToolJson)
+            .WithTools<Api.Mcp.Tools.BankingMcpTools>(mcpToolJson)
+            .WithTools<Api.Mcp.Tools.ReviewMcpTools>(mcpToolJson);
         // Assistant data tools read through the same GET actions and filters as the pages.
         builder.Services.AddScoped<Api.Mcp.McpControllerReader>();
         builder.Services.AddScoped<Api.Service.Ai.IMcpResponseDeidentifier, Api.Service.Ai.McpResponseDeidentifier>();

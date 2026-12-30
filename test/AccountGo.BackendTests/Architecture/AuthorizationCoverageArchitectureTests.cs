@@ -357,7 +357,7 @@ namespace AccountGo.BackendTests.Architecture
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var group in groups)
             {
-                Assert.Contains($".WithTools<{group.FullName}>()", appSource);
+                Assert.Contains($".WithTools<{group.FullName}>(mcpToolJson)", appSource);
                 Assert.NotNull(group.GetCustomAttribute<McpServerToolTypeAttribute>());
                 foreach (var method in group.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
                 {
