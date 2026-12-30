@@ -45,6 +45,8 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Fixed
 
+- The assistant's messages no longer hide the code that stands in for a client, vendor, bank account or person. This happened now and then, when the code was made up mostly of digits.
+
 - "Save & issue" works again when you edit a draft invoice, and adding lines to a saved draft no longer fails.
 
 - If someone else removed a line from an invoice while you were editing it, saving now asks you to reload instead of silently leaving your line out.
