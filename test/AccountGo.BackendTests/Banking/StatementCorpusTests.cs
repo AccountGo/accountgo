@@ -3,6 +3,7 @@
 
 #nullable enable
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -108,17 +109,17 @@ public class StatementCorpusTests
     }
 
     [Theory]
-    [InlineData("(1,234.56)", -1234.56, null)]
-    [InlineData("1234.56-", -1234.56, null)]
-    [InlineData("1,234.56 CR", 1234.56, null)]
-    [InlineData("1,234.56 DR", -1234.56, null)]
-    [InlineData("$1,234.56", 1234.56, null)]
-    [InlineData("1.234,56 €", 1234.56, ",")]
-    [InlineData("1,466.01 PHP", 1466.01, ".")]
-    public void AmountVariants_SharedParser(string raw, double expected, string? decimalSeparator)
+    [InlineData("(1,234.56)", "-1234.56", null)]
+    [InlineData("1234.56-", "-1234.56", null)]
+    [InlineData("1,234.56 CR", "1234.56", null)]
+    [InlineData("1,234.56 DR", "-1234.56", null)]
+    [InlineData("$1,234.56", "1234.56", null)]
+    [InlineData("1.234,56 €", "1234.56", ",")]
+    [InlineData("1,466.01 PHP", "1466.01", ".")]
+    public void AmountVariants_SharedParser(string raw, string expected, string? decimalSeparator)
     {
         char? sep = string.IsNullOrEmpty(decimalSeparator) ? null : decimalSeparator[0];
-        Assert.Equal((decimal)expected, BankStatementParser.ParseAmount(raw, "Amount", sep));
+        Assert.Equal(decimal.Parse(expected, CultureInfo.InvariantCulture), BankStatementParser.ParseAmount(raw, "Amount", sep));
     }
 
     [Fact]

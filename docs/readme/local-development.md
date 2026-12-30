@@ -6,7 +6,7 @@ These steps start the community edition on your own machine. Commands use a POSI
 
 ## 1. Install prerequisites and clone
 
-Install Git, the .NET 10 SDK, Node.js 22.22.2+, 24.15.0+, or 26+, pnpm 12, and OpenSSL. SQLite is built into the API; the `sqlite3` command-line tool is optional. For PostgreSQL, install PostgreSQL and its client tools, or run a local PostgreSQL server with Docker. Verify:
+Install Git, the .NET 11 SDK, Node.js 22.22.2+, 24.15.0+, or 26+, pnpm 12, and OpenSSL. SQLite is built into the API; the `sqlite3` command-line tool is optional. For PostgreSQL, install PostgreSQL and its client tools, or run a local PostgreSQL server with Docker. Verify:
 
 ```bash
 git --version

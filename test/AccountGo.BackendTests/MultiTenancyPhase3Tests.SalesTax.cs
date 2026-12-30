@@ -93,13 +93,17 @@ namespace AccountGo.BackendTests
         public MultiTenancyPhase3SalesTaxTests(ITestOutputHelper output) : base(output) { }
 
         [Theory]
-        [InlineData(100, 1, 0, 100, 12, 112)]
-        [InlineData(200, 1, 10, 180, 21.60, 201.60)]
-        [InlineData(0.05, 3, 10, 0.14, 0.02, 0.16)]
-        [InlineData(2.30, 1, 5, 2.19, 0.26, 2.45)]
+        [InlineData("100", "1", "0", "100", "12", "112")]
+        [InlineData("200", "1", "10", "180", "21.60", "201.60")]
+        [InlineData("0.05", "3", "10", "0.14", "0.02", "0.16")]
+        [InlineData("2.30", "1", "5", "2.19", "0.26", "2.45")]
         public async Task SalesTax_SaveReadAndIssue_UseRoundedExclusiveLineTax(
-            decimal price, decimal quantity, decimal discount, decimal subtotal, decimal taxAmount, decimal total)
+            string priceText, string quantityText, string discountText, string subtotalText, string taxAmountText, string totalText)
         {
+            // Written as text: an attribute can't hold a decimal, and a double isn't exact.
+            static decimal Exact(string value) => decimal.Parse(value, CultureInfo.InvariantCulture);
+            var (price, quantity, discount) = (Exact(priceText), Exact(quantityText), Exact(discountText));
+            var (subtotal, taxAmount, total) = (Exact(subtotalText), Exact(taxAmountText), Exact(totalText));
             var taxId = AddSalesTax(12m);
             var invoice = await NewTaxInvoice();
             invoice.Status = "Draft";

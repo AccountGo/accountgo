@@ -227,7 +227,7 @@ public sealed class CliOAuthService : ICliOAuthService
         if (!FixedTimeEqualsUtf8(expectedChallenge, request.CodeChallenge))
             throw OAuthException.InvalidGrant("Invalid PKCE verifier");
 
-        var rows = await _db.Database.ExecuteSqlInterpolatedAsync(
+        var rows = await _db.Database.ExecuteSqlAsync(
             $@"UPDATE ""OAuthAuthorizationRequests""
                SET ""ConsumedAt"" = {now}
                WHERE ""Id"" = {request.Id}

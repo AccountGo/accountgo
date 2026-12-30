@@ -109,7 +109,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Build solution (warnings as errors)
         run: dotnet build accountgo.sln -c Release --no-incremental
@@ -123,7 +123,7 @@ jobs:
 
       - name: Local OCR quality gates
         env:
-          ACCOUNTGO_TEST_OCR_WORKER: ${{ github.workspace }}/.build/bin/Api.CaptureWorker/Release/net10.0/Api.CaptureWorker.dll
+          ACCOUNTGO_TEST_OCR_WORKER: ${{ github.workspace }}/.build/bin/Api.CaptureWorker/Release/net11.0/Api.CaptureWorker.dll
         run: dotnet test test/AccountGo.BackendTests/AccountGo.BackendTests.csproj -c Release --no-build --filter 'Category=LocalOcr'
 
       - name: Services tests
@@ -155,7 +155,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # The roles a hosted Postgres (Supabase) has, so the Data API lockdown runs as it does there.
       - name: Create hosted API roles

@@ -1,4 +1,6 @@
 using System;
+using System.Data.Common;
+using System.Linq;
 using Npgsql;
 
 namespace Api.Data.Postgres
@@ -9,13 +11,17 @@ namespace Api.Data.Postgres
     /// </summary>
     public static class PostgresConnectionString
     {
+        // Npgsql 11 refuses a connection string that names these, even when they are off.
+        private static readonly string[] RetiredOptions =
+            ["Multiplexing", "Write Coalescing Buffer Threshold Bytes", "WriteCoalescingBufferThresholdBytes"];
+
         public static string Normalize(string connectionString)
         {
             var value = connectionString.Trim().Trim('"');
             if (!value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
                 && !value.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
             {
-                return value;
+                return WithoutRetiredOptions(value);
             }
 
             var uri = new Uri(value);
@@ -38,6 +44,8 @@ namespace Api.Data.Postgres
                 var parts = pair.Split('=', 2);
                 var key = Uri.UnescapeDataString(parts[0]);
                 var option = parts.Length > 1 ? Uri.UnescapeDataString(parts[1]) : string.Empty;
+                if (RetiredOptions.Contains(key, StringComparer.OrdinalIgnoreCase))
+                    continue;
                 if (key.Equals("sslmode", StringComparison.OrdinalIgnoreCase))
                     builder["SSL Mode"] = option.Replace("-", string.Empty); // verify-full -> VerifyFull
                 else
@@ -49,6 +57,17 @@ namespace Api.Data.Postgres
                 builder.SslMode = SslMode.Require;
 
             return builder.ConnectionString;
+        }
+
+        private static string WithoutRetiredOptions(string value)
+        {
+            if (!RetiredOptions.Any(option => value.Contains(option, StringComparison.OrdinalIgnoreCase)))
+                return value;
+
+            var options = new DbConnectionStringBuilder { ConnectionString = value };
+            foreach (var option in RetiredOptions)
+                options.Remove(option);
+            return options.ConnectionString;
         }
     }
 }

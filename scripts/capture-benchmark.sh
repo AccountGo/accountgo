@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 CONFIG="${CAPTURE_BENCHMARK_CONFIG:-Release}"
-WORKER_DLL="${ACCOUNTGO_TEST_OCR_WORKER:-$REPO_ROOT/.build/bin/Api.CaptureWorker/$CONFIG/net10.0/Api.CaptureWorker.dll}"
+WORKER_DLL="${ACCOUNTGO_TEST_OCR_WORKER:-$REPO_ROOT/.build/bin/Api.CaptureWorker/$CONFIG/net11.0/Api.CaptureWorker.dll}"
 
 if [[ ! -f "$WORKER_DLL" ]]; then
   echo "Building Api.CaptureWorker ($CONFIG)..." >&2

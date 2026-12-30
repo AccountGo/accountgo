@@ -10,7 +10,7 @@
                                              ▼
                           ┌──────────────────────────────────────┐
                           │        Cloudflare Containers         │
-                          │   (.NET 10 ASP.NET Core Web API)     │
+                          │   (.NET 11 ASP.NET Core Web API)     │
                           │          api.accountgo.dev           │
                           └──────────────────┬───────────────────┘
                                              │
@@ -26,7 +26,7 @@
 | Layer | Technologies |
 | :--- | :--- |
 | **Frontend** | React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide React, React Router 7 |
-| **Backend API** | .NET 10, ASP.NET Core Web API, C# 14 |
+| **Backend API** | .NET 11, ASP.NET Core Web API, C# 15 |
 | **Data Access** | Entity Framework Core 10, SQLite, PostgreSQL, SQL Server support |
 | **Security & Auth** | ASP.NET Core Identity, JWT Bearer, HTTP-only Refresh Cookies, Rate Limiting |
 | **Orchestration** | .NET Aspire (`src.AppHost`, `src.ServiceDefaults`) |
@@ -46,7 +46,7 @@ accountgo/
 │   ├── readme/                 # Modular README sections
 │   └── screenshots/            # High-resolution application screenshots
 ├── src/
-│   ├── Api/                    # ASP.NET Core Web API (.NET 10) & Worker adapter
+│   ├── Api/                    # ASP.NET Core Web API (.NET 11) & Worker adapter
 │   ├── Core/                   # Domain entities, value objects, and interfaces
 │   ├── Dto/                    # Data Transfer Objects for API contracts
 │   ├── MigrationService/       # EF Core automated database migration runner

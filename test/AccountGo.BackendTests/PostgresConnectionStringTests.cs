@@ -38,5 +38,17 @@ namespace AccountGo.BackendTests
             const string value = "Host=localhost;Database=accountgo;Username=postgres";
             Assert.Equal(value, PostgresConnectionString.Normalize(value));
         }
+
+        [Theory]
+        [InlineData("Host=localhost;Database=accountgo;Password=\"p;w\";Multiplexing=false;Write Coalescing Buffer Threshold Bytes=1000;Maximum Pool Size=7")]
+        [InlineData("postgres://u:p%3Bw@localhost/accountgo?multiplexing=true&WriteCoalescingBufferThresholdBytes=1000&Maximum%20Pool%20Size=7")]
+        public void OptionsThatNpgsqlNoLongerKnows_AreDropped(string value)
+        {
+            var builder = new NpgsqlConnectionStringBuilder(PostgresConnectionString.Normalize(value));
+
+            Assert.Equal("accountgo", builder.Database);
+            Assert.Equal("p;w", builder.Password);
+            Assert.Equal(7, builder.MaxPoolSize);
+        }
     }
 }

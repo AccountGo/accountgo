@@ -3,6 +3,7 @@
 
 #nullable enable
 using System;
+using System.Globalization;
 using System.Linq;
 using Dto.Banking;
 using Services.Banking;
@@ -303,26 +304,26 @@ public class BankStatementParserTests
     }
 
     [Theory]
-    [InlineData("-0,5", -0.5)]
-    [InlineData("-100.5", -100.5)]
-    [InlineData("-45.0000", -45.0000)]
-    [InlineData("1.234.567", 1234567)]
-    [InlineData("1,234,567", 1234567)]
-    [InlineData("1,234", 1234)]
-    [InlineData("12,50", 12.50)]
-    [InlineData("1.234,56", 1234.56)]
-    [InlineData("1,234.56", 1234.56)]
-    [InlineData("-0.50", -0.50)]
-    [InlineData("-1,234.56", -1234.56)]
-    [InlineData("1234.56", 1234.56)]
-    public void Ofx_AmountNormalizesUsAndEuropeanGrouping(string raw, double expected)
+    [InlineData("-0,5", "-0.5")]
+    [InlineData("-100.5", "-100.5")]
+    [InlineData("-45.0000", "-45.0000")]
+    [InlineData("1.234.567", "1234567")]
+    [InlineData("1,234,567", "1234567")]
+    [InlineData("1,234", "1234")]
+    [InlineData("12,50", "12.50")]
+    [InlineData("1.234,56", "1234.56")]
+    [InlineData("1,234.56", "1234.56")]
+    [InlineData("-0.50", "-0.50")]
+    [InlineData("-1,234.56", "-1234.56")]
+    [InlineData("1234.56", "1234.56")]
+    public void Ofx_AmountNormalizesUsAndEuropeanGrouping(string raw, string expected)
     {
         var ofx = $"<OFX><BANKTRANLIST><STMTTRN><DTPOSTED>20261001<TRNAMT>{raw}<FITID>T1<NAME>X</STMTTRN></BANKTRANLIST></OFX>";
 
         var row = Assert.Single(BankStatementParser.ParseOfx(ofx));
 
         Assert.True(row.IsValid, row.Error);
-        Assert.Equal((decimal)expected, row.Amount);
+        Assert.Equal(decimal.Parse(expected, CultureInfo.InvariantCulture), row.Amount);
     }
 
     // ---------------------------------------------------------------- closing balance (#522)

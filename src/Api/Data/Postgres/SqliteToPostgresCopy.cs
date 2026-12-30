@@ -302,7 +302,8 @@ namespace Api.Data.Postgres
         internal static decimal ToDecimal(object value) => value switch
         {
             string s => decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture),
-            double d => (decimal)d,
+            // 15 digits, the way the amount was written. A direct cast keeps the binary error from .NET 11.
+            double d => decimal.Parse(d.ToString("G15", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture),
             _ => Convert.ToDecimal(value, CultureInfo.InvariantCulture),
         };
 
