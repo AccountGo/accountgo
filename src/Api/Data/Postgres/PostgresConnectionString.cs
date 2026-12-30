@@ -12,7 +12,8 @@ namespace Api.Data.Postgres
     public static class PostgresConnectionString
     {
         // Npgsql 11 refuses a connection string that names these, even when they are off.
-        private static readonly string[] RetiredOptions = ["Multiplexing", "Write Coalescing Buffer Threshold Bytes"];
+        private static readonly string[] RetiredOptions =
+            ["Multiplexing", "Write Coalescing Buffer Threshold Bytes", "WriteCoalescingBufferThresholdBytes"];
 
         public static string Normalize(string connectionString)
         {

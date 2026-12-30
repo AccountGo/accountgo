@@ -41,7 +41,7 @@ namespace AccountGo.BackendTests
 
         [Theory]
         [InlineData("Host=localhost;Database=accountgo;Password=\"p;w\";Multiplexing=false;Write Coalescing Buffer Threshold Bytes=1000;Maximum Pool Size=7")]
-        [InlineData("postgres://u:p%3Bw@localhost/accountgo?multiplexing=true&Maximum%20Pool%20Size=7")]
+        [InlineData("postgres://u:p%3Bw@localhost/accountgo?multiplexing=true&WriteCoalescingBufferThresholdBytes=1000&Maximum%20Pool%20Size=7")]
         public void OptionsThatNpgsqlNoLongerKnows_AreDropped(string value)
         {
             var builder = new NpgsqlConnectionStringBuilder(PostgresConnectionString.Normalize(value));
