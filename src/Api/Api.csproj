@@ -42,7 +42,7 @@
     <!-- Pinned: the sign-in libraries request 10.0.2, which has a known denial-of-service vulnerability. -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
-    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="1.4.2" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Data\ChartOfAccounts.csv" />
