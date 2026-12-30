@@ -60,6 +60,7 @@ import {
 } from "./auth-pool-fallback";
 import { ContainerInUse, isRolloutExit } from "./lost-container";
 import { RuntimeFlags, TIERED_CAPACITY_FLAG_KEY, AUTH_CAPACITY_FLAG_KEY } from "./runtime-flags";
+import { fetchFromStub } from "./stub-fetch";
 import {
   isServerTimingEnabled,
   logSlowWorkerRequest,
@@ -649,8 +650,10 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
       headers.set(CAPACITY_POOL_HEADER, "paid");
       const versionId = env.CF_VERSION_METADATA?.id || "dev";
       const name = resolvePoolContainerName("paid", versionId);
-      const stub = binding.get(binding.idFromName(name), { locationHint: "enam" });
-      return stub.fetch(new Request(request, { headers }));
+      return fetchFromStub(
+        () => binding.get(binding.idFromName(name), { locationHint: "enam" }),
+        new Request(request, { headers })
+      );
     }
 
     // Opt-in non-blocking warm-up of the V2 paid pool when a scan panel opens (?warmup=1), throttled to 1/60s per isolate.
@@ -725,7 +728,7 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
               },
               v1: v1StartingPool,
             })
-          : await getV1Stub().fetch(request);
+          : await fetchFromStub(getV1Stub, request, { replayReads: !isAdminRequest });
       const hint = parseCapacityPool(response.headers.get(CAPACITY_HINT_HEADER));
       if (hint) capacityRouter.remember(slug, hint);
       return response;
@@ -748,15 +751,20 @@ async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionConte
         : resolvePoolContainerName(pool, versionId);
     const headers = new Headers(request.headers);
     headers.set(CAPACITY_POOL_HEADER, pool);
-    const stub = binding.get(binding.idFromName(poolContainerName), { locationHint: "enam" });
-    const response = await stub.fetch(new Request(request, { headers }));
+    const response = await fetchFromStub(
+      () => binding.get(binding.idFromName(poolContainerName), { locationHint: "enam" }),
+      new Request(request, { headers }),
+      { replayReads: !isAdminRequest }
+    );
     const hint = parseCapacityPool(response.headers.get(CAPACITY_HINT_HEADER));
     if (hint) capacityRouter.remember(slug, hint);
     return response;
   }
 
-  const id = env.CONTAINER.idFromName(containerName);
   // Prefer US placement for new Durable Objects (existing DO names keep their original region).
-  const stub = env.CONTAINER.get(id, { locationHint: "enam" });
-  return stub.fetch(request);
+  return fetchFromStub(
+    () => env.CONTAINER.get(env.CONTAINER.idFromName(containerName), { locationHint: "enam" }),
+    request,
+    { replayReads: !isAdminRequest }
+  );
 }
