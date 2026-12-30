@@ -87,6 +87,8 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 ### Self-hosting
 
 - Optional AI field mapping for document capture (off by default; requires an Anter capture-mapper agent and a mapping policy).
+- Building AccountGo from source now needs the .NET 11 SDK. The Docker image already includes everything it needs.
+- The optional local Aspire host now needs the Aspire CLI. Building the solution doesn't.
 
 ## [0.3.0] - 2026-11-21
 

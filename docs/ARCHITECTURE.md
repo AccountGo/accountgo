@@ -6,7 +6,7 @@ This document details the architectural principles, component structure, and ope
 
 ## 1. System Overview
 
-AccountGo is a cloud-native, multi-tenant accounting and Enterprise Resource Planning (ERP) platform designed for modern business operations. The solution is partitioned into a high-performance .NET 10 API backend and a React 19 single-page application (SPA), running either locally, in containers, or deployed globally across Cloudflare edge compute.
+AccountGo is a cloud-native, multi-tenant accounting and Enterprise Resource Planning (ERP) platform designed for modern business operations. The solution is partitioned into a high-performance .NET 11 API backend and a React 19 single-page application (SPA), running either locally, in containers, or deployed globally across Cloudflare edge compute.
 
 ```mermaid
 flowchart TD
@@ -20,7 +20,7 @@ flowchart TD
         CFContainers["Cloudflare Containers / Edge Runtime (Backend API)"]
     end
 
-    subgraph Backend[".NET 10 Backend Core"]
+    subgraph Backend[".NET 11 Backend Core"]
         API["AccountGo.Api (REST Controllers & Middleware)"]
         Core["AccountGo.Core (Domain Entities & Business Services)"]
         Infra["AccountGo.Services (Business Services & EF Core Data Access)"]

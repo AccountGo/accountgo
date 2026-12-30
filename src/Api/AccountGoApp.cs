@@ -315,6 +315,8 @@ public static class AccountGoApp
             {
                 options.SerializerSettings.ContractResolver = resolver;
                 options.SerializerSettings.ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore;
+                // Amounts in untyped bodies must not pass through double: from .NET 11, 100.10 would become 100.0999…
+                options.SerializerSettings.FloatParseHandling = Newtonsoft.Json.FloatParseHandling.Decimal;
             });
 
         // Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle

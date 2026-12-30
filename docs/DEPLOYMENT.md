@@ -46,7 +46,7 @@ If serving the built SPA from a custom static web server or reverse proxy, serve
 
 ---
 
-## 3. Self-host: Backend API (.NET 10)
+## 3. Self-host: Backend API (.NET 11)
 
 ### 3.1 Wrangler / Cloudflare Containers
 

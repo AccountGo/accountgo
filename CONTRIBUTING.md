@@ -55,7 +55,7 @@ Have an idea for AccountGo?
 
 ### Prerequisites
 
-- **.NET SDK**: .NET 10.0+ (or latest supported SDK)
+- **.NET SDK**: .NET 11.0+ (or latest supported SDK)
 - **Node.js**: v22+
 - **Package Manager**: `pnpm` (v9+)
 - **Git**

@@ -1,5 +1,5 @@
-# Multi-stage build for AccountGo API (.NET 10)
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build-env
+# Multi-stage build for AccountGo API (.NET 11)
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build-env
 WORKDIR /app
 
 # Copy Directory props/targets
@@ -35,7 +35,7 @@ RUN case "$TARGETARCH" in arm64) RID=linux-arm64 ;; *) RID=linux-x64 ;; esac \
 RUN if [ -f src/Api/BUILD_SHA ]; then cp src/Api/BUILD_SHA /app/BUILD_SHA; else echo "dev" > /app/BUILD_SHA; fi
 
 # Runtime stage
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
+FROM mcr.microsoft.com/dotnet/aspnet:11.0
 
 WORKDIR /app
 COPY --from=build-env /app/out ./
