@@ -385,9 +385,20 @@ public sealed partial class AssistantPseudonymService : IAssistantPseudonymServi
         var prefix = AssistantPseudonymKind.RolePrefix(kind);
         using var hmac = new HMACSHA256(sessionKey);
         var digest = hmac.ComputeHash(Encoding.UTF8.GetBytes($"{kind}|{publicId}"));
-        var hex8 = Convert.ToHexString(digest.AsSpan(0, 4));
-        var hex12 = Convert.ToHexString(digest.AsSpan(0, 6));
-        return ($"{prefix}-{hex8}", $"{prefix}-{hex12}");
+        return (Code(4), Code(6));
+
+        // Eight digits in a row look like an account number, and masking would hide the code in a message: derive another.
+        string Code(int bytes)
+        {
+            var hash = digest;
+            var code = $"{prefix}-{Convert.ToHexString(hash.AsSpan(0, bytes))}";
+            for (var i = 0; i < 16 && McpFieldClassificationRegistry.ScrubEmbeddedPii(code) != code; i++)
+            {
+                hash = hmac.ComputeHash(hash);
+                code = $"{prefix}-{Convert.ToHexString(hash.AsSpan(0, bytes))}";
+            }
+            return code;
+        }
     }
 
     private static AssistantPseudonymEntity NormalizeEntity(string kind, string publicId, string? displayText = null)
