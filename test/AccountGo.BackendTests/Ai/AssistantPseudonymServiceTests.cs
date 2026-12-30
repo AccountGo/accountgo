@@ -186,6 +186,37 @@ public sealed class AssistantPseudonymServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public void Codes_AreNeverHiddenByTheMaskingOfNumbers()
+    {
+        var key = new byte[32];
+        var rederived = 0;
+        for (var i = 0; i < 5_000; i++)
+        {
+            var publicId = $"cus_{i}";
+            var (code8, code12) = AssistantPseudonymService.ComputeCandidateTokens(key, AssistantPseudonymKind.Customer, publicId);
+            Assert.Matches(@"^C-[0-9A-F]{8}$", code8);
+            Assert.Matches(@"^C-[0-9A-F]{12}$", code12);
+            Assert.Equal((code8, code12), AssistantPseudonymService.ComputeCandidateTokens(key, AssistantPseudonymKind.Customer, publicId));
+            foreach (var code in new[] { code8, code12 })
+            {
+                var message = $"No record '{code}' for clientId in this workspace.";
+                Assert.Equal(message, McpFieldClassificationRegistry.ScrubEmbeddedPii(message));
+            }
+
+            // A code that was never hidden stays the same, so conversations already under way keep their codes.
+            var digest = System.Security.Cryptography.HMACSHA256.HashData(key, System.Text.Encoding.UTF8.GetBytes($"customer|{publicId}"));
+            var first = "C-" + Convert.ToHexString(digest.AsSpan(0, 4));
+            if (McpFieldClassificationRegistry.ScrubEmbeddedPii(first) == first)
+                Assert.Equal(first, code8);
+            else
+                rederived++;
+        }
+
+        // About 2.3% of codes come out as digits only, so this covers the case that used to be hidden.
+        Assert.InRange(rederived, 50, 200);
+    }
+
+    [Fact]
     public async Task ResolveToken_EnforcesScopeAndExpiry()
     {
         var t0 = new DateTimeOffset(2026, 11, 23, 12, 0, 0, TimeSpan.Zero);
