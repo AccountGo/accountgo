@@ -331,7 +331,14 @@ public class YearEndCloseTests
                 LockChanges,
                 allowUnapprovedIndividualMapping,
                 Partners,
-                PartnerShares);
+                PartnerShares,
+                time: new FixedClock(D(2026, 12, 1)));
+        }
+
+        /// <summary>FY2025 has ended and FY2026 has not, whatever today is.</summary>
+        private sealed class FixedClock(DateTime now) : TimeProvider
+        {
+            public override DateTimeOffset GetUtcNow() => new(DateTime.SpecifyKind(now, DateTimeKind.Utc));
         }
 
         public void Dispose() { }
@@ -780,7 +787,7 @@ public class YearEndCloseTests
     [Fact]
     public void Close_SecondYear_ZerosOnlyThatYearsDrawings_NotPriorYearsAlreadyClosed()
     {
-        // FY2026 and FY2027 both already ended relative to "today" (Oct 2026+).
+        // FY2026 and FY2027 both already ended on the harness clock (1 December 2026).
         using var harness = new Harness(booksStartDate: D(2026, 1, 1));
         foreach (var fy in harness.FiscalYears.Table.ToList())
             harness.FiscalYears.Delete(fy);

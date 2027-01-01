@@ -17,6 +17,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3BankingRegisterTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => new(2026, 1, 1);
+
         [Fact]
         public async Task Register_ShowsReceiptAndBillPayment_WithRunningBalance()
         {

@@ -36,6 +36,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3ReportsTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => new(2026, 1, 1);
+
         [Fact]
         public async Task Reports_FilterLedgerDates_KeepOpeningBalances_AndBalanceWithContraAccounts()
         {

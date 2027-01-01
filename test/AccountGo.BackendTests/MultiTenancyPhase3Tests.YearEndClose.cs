@@ -46,10 +46,12 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3YearEndCloseTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => new(LastYearEnd.Year, 1, 1);
+
         [Fact]
         public async Task YearEndClose_PreviewCloseLockReopen_AndEntityTypeBlockedWhileClosed()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyStart = new DateTime(fyEnd.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
             var midYear = fyStart.AddMonths(5);
@@ -166,7 +168,7 @@ namespace AccountGo.BackendTests
         [Fact]
         public async Task BooksLock_CannotMoveBeforeLatestClosedFiscalYearEnd()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyStart = new DateTime(fyEnd.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
             var midYear = fyStart.AddMonths(5);
@@ -203,7 +205,7 @@ namespace AccountGo.BackendTests
         [Fact]
         public async Task YearEndClose_PostingFailure_RollsBackClosedAtJournalAndLock()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
 
             WithDb(db =>
@@ -261,7 +263,7 @@ namespace AccountGo.BackendTests
         [SqliteFact]
         public async Task YearEndReopen_AuditWriteFailureRollsBackReversalAndLock()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
             WithDb(db =>
             {

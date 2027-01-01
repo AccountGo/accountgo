@@ -26,6 +26,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3ReviewToolsTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 2);
+
         [Theory]
         [InlineData("get_fiscal_years")]
         [InlineData("get_equity_statement")]

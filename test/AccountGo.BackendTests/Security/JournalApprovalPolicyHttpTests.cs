@@ -553,7 +553,7 @@ namespace AccountGo.BackendTests.Security
 
             var draft = new
             {
-                journalDate = DateTime.UtcNow.Date.AddDays(-1),
+                journalDate = DateTime.UtcNow.Date,
                 voucherType = 6,
                 memo = "Reviewed adjustment",
                 journalEntryLines = new[]

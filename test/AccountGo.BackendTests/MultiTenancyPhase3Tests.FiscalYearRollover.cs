@@ -52,7 +52,7 @@ namespace AccountGo.BackendTests
         [Fact]
         public async Task OpeningBalance_DatedInLaterOpenYear_IsAccepted()
         {
-            var later = DateTime.Parse("2027-06-01", CultureInfo.InvariantCulture);
+            var later = new DateTime(DateTime.UtcNow.Year + 1, 6, 1);
 
             var created = await CreateBankOk(new CreateBankAccountRequest
             {

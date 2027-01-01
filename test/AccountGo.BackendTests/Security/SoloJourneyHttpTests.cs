@@ -454,7 +454,7 @@ namespace AccountGo.BackendTests.Security
             var revenue = AccountId(slug, "40100");
             var draft = new
             {
-                journalDate = DateTime.UtcNow.Date.AddDays(-1),
+                journalDate = DateTime.UtcNow.Date,
                 voucherType = 6,
                 memo = "Owner-prepared adjustment",
                 journalEntryLines = new object[]
@@ -511,7 +511,7 @@ namespace AccountGo.BackendTests.Security
             var revenue = AccountId(slug, "40100");
             var draft = new
             {
-                journalDate = DateTime.UtcNow.Date.AddDays(-1),
+                journalDate = DateTime.UtcNow.Date,
                 voucherType = 6,
                 memo = "Draft before downgrade",
                 journalEntryLines = new object[]
@@ -608,7 +608,7 @@ namespace AccountGo.BackendTests.Security
             var revenue = AccountId(slug, "40100");
             var draft = new
             {
-                journalDate = DateTime.UtcNow.Date.AddDays(-1),
+                journalDate = DateTime.UtcNow.Date,
                 voucherType = 6,
                 memo = "Owner still posts after invite",
                 journalEntryLines = new object[]

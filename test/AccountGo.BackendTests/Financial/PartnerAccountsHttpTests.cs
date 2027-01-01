@@ -633,7 +633,7 @@ public sealed class PartnerAccountsHttpTests : IAsyncLifetime
                 db.SaveChanges();
             }
 
-            var response = await host.Send(HttpMethod.Post, "/api/Financials/Partners/Setup", new { date = new DateTime(2026, 6, 30), partners = new[] { new { name = "Avery", percent = 50m, capital = 0m, drawings = 0m }, new { name = "Blake", percent = 50m, capital = 0m, drawings = 0m } } }, user.Token, "partner-setup-available");
+            var response = await host.Send(HttpMethod.Post, "/api/Financials/Partners/Setup", new { date = DateTime.UtcNow.Date, partners = new[] { new { name = "Avery", percent = 50m, capital = 0m, drawings = 0m }, new { name = "Blake", percent = 50m, capital = 0m, drawings = 0m } } }, user.Token, "partner-setup-available");
 
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }

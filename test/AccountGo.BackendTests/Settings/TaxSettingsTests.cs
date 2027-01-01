@@ -385,7 +385,7 @@ namespace AccountGo.BackendTests.Settings
                 return new Dto.Sales.SalesInvoice
                 {
                     CustomerId = customer.Id,
-                    InvoiceDate = DateTime.Parse("2026-10-24", CultureInfo.InvariantCulture),
+                    InvoiceDate = DateTime.UtcNow.Date,
                     Status = "Open",
                     SalesInvoiceLines = new List<Dto.Sales.SalesInvoiceLine>
                     {

@@ -27,6 +27,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3BooksLockTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 60);
+
         [Fact]
         public async Task BooksLock_PutLaterWithoutReason_WritesHistory_And_BlocksLockedPosting()
         {

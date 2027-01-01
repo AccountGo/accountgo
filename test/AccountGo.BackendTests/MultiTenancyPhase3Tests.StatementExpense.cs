@@ -58,6 +58,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3StatementExpenseTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 30);
+
         [Fact]
         public async Task RecordExpense_FromStatementLine_BooksGeneralItem_AndCreatesVendorOnce()
         {

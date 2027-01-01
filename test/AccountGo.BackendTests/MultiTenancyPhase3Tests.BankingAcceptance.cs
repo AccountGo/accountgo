@@ -27,6 +27,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3BankingAcceptanceTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 2);
+
         [Fact]
         public async Task Acceptance_200LineDayFirstCsv_ImportsAllRowsWithCorrectDates_AndRefusesReimportAsAlreadyImported()
         {

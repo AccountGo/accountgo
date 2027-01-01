@@ -32,14 +32,15 @@ public sealed class MultiTenancyPhase3DashboardPeriodTests : MultiTenancyPhase3T
 {
     public MultiTenancyPhase3DashboardPeriodTests(ITestOutputHelper output) : base(output) { }
 
+    protected override DateTime BooksStart => new(LastYearEnd.Year, 1, 1);
+
     [Fact]
     public async Task DashboardPeriodFigures_FollowTheRangeAndLeaveOutYearEndClosing()
     {
-        var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+        var fyEnd = LastYearEnd;
         var fyStart = new DateTime(fyEnd.Year, 1, 1);
         var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
         var activityDay = fyStart.AddMonths(1);
-        if (activityDay > fyEnd) activityDay = fyStart;
         WithDb(db =>
         {
             var fy = db.FinancialYears.Single(y => y.FiscalYearCode == fyCode);
@@ -79,8 +80,7 @@ public sealed class MultiTenancyPhase3DashboardPeriodTests : MultiTenancyPhase3T
 
         // The year-end month's sales trend shows operating revenue only, not the closing transfer.
         var closingMonth = year.GetProperty("monthlySales").EnumerateArray().Last().GetProperty("amount").GetDecimal();
-        var operatingInClosingMonth = activityDay.Year == fyEnd.Year && activityDay.Month == fyEnd.Month ? 100m : 0m;
-        Assert.Equal(operatingInClosingMonth, closingMonth);
+        Assert.Equal(0m, closingMonth);
 
         // A one-day range includes entries dated on its end day.
         var day = await Summary(activityDay, activityDay);
@@ -89,19 +89,16 @@ public sealed class MultiTenancyPhase3DashboardPeriodTests : MultiTenancyPhase3T
         Assert.Equal(70m, Kpi(day, "cashFlowYtd"));
 
         // A range after the activity leaves it out.
-        if (activityDay.AddDays(1) <= fyEnd)
-        {
-            var later = await Summary(activityDay.AddDays(1), fyEnd);
-            Assert.Equal(0m, Kpi(later, "moneyFromFreelanceWorkYtd"));
-            Assert.Equal(0m, Kpi(later, "drawingsYtd"));
-        }
+        var later = await Summary(activityDay.AddDays(1), fyEnd);
+        Assert.Equal(0m, Kpi(later, "moneyFromFreelanceWorkYtd"));
+        Assert.Equal(0m, Kpi(later, "drawingsYtd"));
     }
 
     [Fact]
     public async Task DashboardDrawings_InPartnerMode_IncludesPartnerDrawingsAccounts()
     {
-        var fyEnd = DateTime.UtcNow.Date;
-        var fyStart = new DateTime(fyEnd.Year, 1, 1);
+        var fyEnd = LastYearEnd;
+        var fyStart = BooksStart;
         WithDb(db =>
         {
             var setting = db.CompanySettings.Single();
