@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using Api.DocumentCaptures;
+using Api.DocumentCaptures.Parsing;
 using Microsoft.Extensions.Options;
 using Xunit;
 using Xunit.Abstractions;
@@ -210,6 +211,8 @@ public sealed class LocalOcrLayoutTests(ITestOutputHelper output)
         var options = new DocumentCaptureOptions { Extractor = "local-ocr" };
         options.OcrWorker.WorkerPath = Environment.GetEnvironmentVariable("ACCOUNTGO_TEST_OCR_WORKER");
         options.OcrWorker.ValidateFiles();
+        // As the app does at startup. Without it, a slow machine loses fields of the first document.
+        DocumentTextFieldParser.Warmup();
         using var extractor = new LocalOcrDocumentFieldExtractor(Options.Create(options));
 
         var bytes = await File.ReadAllBytesAsync(Path.Combine(FixtureDirectory, file));
