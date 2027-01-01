@@ -53,6 +53,8 @@ public sealed class MultiTenancyPhase3PerformanceFixtureTests : MultiTenancyPhas
 {
     public MultiTenancyPhase3PerformanceFixtureTests(ITestOutputHelper output) : base(output) { }
 
+    protected override DateTime BooksStart => new(2026, 1, 1);
+
     [Fact]
     public async Task PerformanceBooks_PostedDocumentsAndReconciliationAreCreatedThroughEndpoints()
     {

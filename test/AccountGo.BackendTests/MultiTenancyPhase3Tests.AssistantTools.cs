@@ -92,6 +92,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3AssistantToolsTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 10);
+
         [Fact]
         public async Task AssistantTools_AreListedAsReadOnly()
         {

@@ -30,6 +30,8 @@ public sealed class MultiTenancyPhase3AuditBaselineTests : MultiTenancyPhase3Tes
 {
     public MultiTenancyPhase3AuditBaselineTests(ITestOutputHelper output) : base(output) { }
 
+    protected override DateTime BooksStart => new(2026, 1, 1);
+
     [Fact]
     public async Task AuditBaseline_SigninReportJournalRoleAndExport()
     {

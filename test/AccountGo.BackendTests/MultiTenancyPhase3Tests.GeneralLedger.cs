@@ -38,6 +38,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3GeneralLedgerTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 1);
+
         [Fact]
         public async Task GeneralLedger_FiltersHeaderDatesAndAccounts_RetainsBalancedLinesAndAuditMetadata()
         {

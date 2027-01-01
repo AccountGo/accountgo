@@ -112,6 +112,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3BillsTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 40);
+
         [Fact]
         public async Task Bill_DraftEditApprove_PostsEachLineToItsAccount_AgainstPayables()
         {

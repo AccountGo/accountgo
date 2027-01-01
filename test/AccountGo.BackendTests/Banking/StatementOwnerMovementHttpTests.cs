@@ -46,7 +46,7 @@ public sealed class StatementOwnerMovementHttpTests : IAsyncLifetime
             setting.EntityType = EntityType.SoleProprietor;
             setting.BooksStartDate = new DateTime(2026, 1, 1);
             if (!db.FinancialYears.Any(y => y.StartDate <= Date && y.EndDate >= Date))
-                db.FinancialYears.Add(new FinancialYear { CompanyId = _companyId, FiscalYearCode = "2026", FiscalYearName = "2026", StartDate = new DateTime(2026, 1, 1), EndDate = new DateTime(2026, 12, 31), IsActive = true });
+                db.FinancialYears.Add(new FinancialYear { CompanyId = _companyId, FiscalYearCode = "FY2026", FiscalYearName = "FY2026", StartDate = new DateTime(2026, 1, 1), EndDate = new DateTime(2026, 12, 31), IsActive = true });
             db.SaveChanges();
             var cash = new Account { CompanyId = _companyId, AccountClassId = (int)AccountClasses.Assets, AccountCode = "BANK472", AccountName = "Checking", IsCash = true, DrOrCrSide = DrOrCrSide.Dr };
             db.Accounts.Add(cash);

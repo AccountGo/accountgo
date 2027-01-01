@@ -18,6 +18,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3PriorPeriodAdjustmentTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => new(LastYearEnd.Year, 1, 1);
+
         [Fact]
         public async Task ClosingEntries_SaveJournalEntry_Returns400()
         {
@@ -41,7 +43,7 @@ namespace AccountGo.BackendTests
         [Fact]
         public async Task PriorPeriodAdjustment_AfterClose_ShowsOnBalanceSheet()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyStart = new DateTime(fyEnd.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
             var openStart = fyEnd.AddDays(1);
@@ -117,7 +119,7 @@ namespace AccountGo.BackendTests
         [Fact]
         public async Task PriorPeriodAdjustment_LockedPeriod_Returns400()
         {
-            var fyEnd = DateTime.UtcNow.Date.AddDays(-1);
+            var fyEnd = LastYearEnd;
             var fyCode = "FY" + fyEnd.Year.ToString(CultureInfo.InvariantCulture);
 
             WithDb(db =>

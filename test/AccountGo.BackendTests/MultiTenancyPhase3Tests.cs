@@ -90,7 +90,7 @@ namespace AccountGo.BackendTests
             _otherToken = other.Item1;
             _otherId = other.Item2;
             _slug = "phase-three";
-            var response = await Send(HttpMethod.Post, "/api/organizations", new { name = "Phase Three", slug = _slug }, scoped: false);
+            var response = await Send(HttpMethod.Post, "/api/organizations", new { name = "Phase Three", slug = _slug, booksStartDate = BooksStart }, scoped: false);
             Assert.Equal(HttpStatusCode.Created, response.StatusCode);
             var created = await Json(response);
             var companyPublicId = created.GetProperty("id").GetString()!;
@@ -119,6 +119,18 @@ namespace AccountGo.BackendTests
                     File.Delete(file);
             return Task.CompletedTask;
         }
+
+        /// <summary>
+        /// When the workspace's books start. Entries can't be dated earlier, so a class that dates entries in the past says how
+        /// far back it goes; otherwise it fails in the first days or weeks of a new year.
+        /// </summary>
+        protected virtual DateTime BooksStart => BooksStartCovering(daysAgo: 0);
+
+        /// <summary>The end of the last calendar year: the latest one that is over, and so can be closed whatever today is.</summary>
+        protected static DateTime LastYearEnd => new(DateTime.UtcNow.Year - 1, 12, 31, 0, 0, 0, DateTimeKind.Utc);
+
+        /// <summary>1 January of the year that contains the given day.</summary>
+        protected static DateTime BooksStartCovering(int daysAgo) => new(DateTime.UtcNow.AddDays(-daysAgo).Year, 1, 1);
 
         protected void SetDefaultPaymentInstructions(string text)
         {
@@ -441,6 +453,8 @@ namespace AccountGo.BackendTests
     {
         public MultiTenancyPhase3CoreTests(ITestOutputHelper output) : base(output) { }
 
+        protected override DateTime BooksStart => BooksStartCovering(daysAgo: 40);
+
         [SqliteFact]
         public async Task Create_ProvisionsScopedCleanBooks_Idempotently_AndInvoiceWorks()
         {
@@ -459,7 +473,7 @@ namespace AccountGo.BackendTests
                     Assert.Equal("USD", db.CompanySettings.Single().Currency);
                     Assert.Single(db.GeneralLedgerSettings);
                     Assert.Equal(Enum.GetValues(typeof(SequenceNumberTypes)).Length, db.SequenceNumbers.Count());
-                    Assert.Contains(db.FinancialYears, y => y.StartDate.Year == DateTime.UtcNow.Year && y.IsActive);
+                    Assert.Contains(db.FinancialYears, y => y.StartDate.Year == BooksStart.Year && y.IsActive);
                     Assert.NotEmpty(db.PaymentTerms);
                     Assert.NotEmpty(db.Measurements);
                     Assert.NotEmpty(db.Taxes);
