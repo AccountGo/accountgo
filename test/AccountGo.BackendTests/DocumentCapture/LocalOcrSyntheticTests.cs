@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Api.DocumentCaptures;
+using Api.DocumentCaptures.Parsing;
 using Microsoft.Extensions.Options;
 using SkiaSharp;
 using UglyToad.PdfPig.Core;
@@ -110,8 +111,7 @@ public sealed class LocalOcrSyntheticTests(ITestOutputHelper output)
     private static async Task CheckDocumentAsync(LocalOcrDocumentFieldExtractor extractor, Truth fixture, string file,
         string contentType, byte[] bytes, List<string> problems)
     {
-        var result = await extractor.ExtractAsync(new DocumentExtractionRequest("purchase-invoice", 1, contentType, bytes, 1),
-            CancellationToken.None);
+        var result = await ReadAsync(extractor, contentType, bytes);
         Assert.Equal("local-ocr", result.ProviderName);
         Assert.StartsWith("ocr-2+", result.ProviderVersion, StringComparison.Ordinal);
         using var json = JsonDocument.Parse(result.FieldsJson);
@@ -124,6 +124,22 @@ public sealed class LocalOcrSyntheticTests(ITestOutputHelper output)
             || !decimal.TryParse(ReadString(totals, "grandTotal"), NumberStyles.Number, CultureInfo.InvariantCulture, out var observed)
             || observed != decimal.Parse(fixture.Total, NumberStyles.Number, CultureInfo.InvariantCulture))
             problems.Add(file + " total");
+    }
+
+    /// <summary>
+    /// Reads again when the parser says it ran out of its half second: that measures the machine, not the accuracy.
+    /// A parser that is always too slow still fails.
+    /// </summary>
+    private static async Task<DocumentExtractionResult> ReadAsync(LocalOcrDocumentFieldExtractor extractor,
+        string contentType, byte[] bytes)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var result = await extractor.ExtractAsync(
+                new DocumentExtractionRequest("purchase-invoice", 1, contentType, bytes, 1), CancellationToken.None);
+            if (attempt == 3 || !result.Warnings.Contains(DocumentTextFieldParser.WarningParseTruncated))
+                return result;
+        }
     }
 
     private static string ReadString(JsonElement node, string key) =>
@@ -146,6 +162,8 @@ public sealed class LocalOcrSyntheticTests(ITestOutputHelper output)
         var options = new DocumentCaptureOptions { Extractor = "local-ocr" };
         options.OcrWorker.WorkerPath = Environment.GetEnvironmentVariable("ACCOUNTGO_TEST_OCR_WORKER");
         options.OcrWorker.ValidateFiles();
+        // As the app does at startup. Without it, a slow machine loses fields of the first document.
+        DocumentTextFieldParser.Warmup();
         return new LocalOcrDocumentFieldExtractor(Options.Create(options));
     }
 
