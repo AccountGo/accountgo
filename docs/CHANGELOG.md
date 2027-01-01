@@ -45,6 +45,8 @@ Changes collect under `[Unreleased]` as they ship to production and get a versio
 
 ### Fixed
 
+- Entries shared between a work and a personal workspace can be posted and reversed in a new fiscal year right away. They were refused until someone opened the year in both workspaces, while every other entry opened it by itself.
+
 - While the service is being updated, a page that loads at the wrong moment now tries again by itself instead of showing an error page. If a save is interrupted, you are asked to retry, and it is never sent twice on its own.
 
 - The assistant's messages no longer hide the code that stands in for a client, vendor, bank account or person. This happened now and then, when the code was made up mostly of digits.

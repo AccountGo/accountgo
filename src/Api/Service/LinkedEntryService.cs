@@ -407,9 +407,22 @@ public sealed class LinkedEntryService
         var companyName = _db.Companies.IgnoreQueryFilters().Where(c => c.Id == companyId).Select(c => c.Name).SingleOrDefault() ?? $"workspace {companyId}";
         var year = _db.FinancialYears.IgnoreQueryFilters().AsNoTracking().FirstOrDefault(y => y.CompanyId == companyId
             && y.StartDate.Date <= date.Date && y.EndDate.Date >= date.Date);
+        if (year == null && PostingOpensYear(companyId, date)) return null;
         if (year == null) return new(409, "linked_entry_no_fiscal_year", $"{companyName} has no financial year covering {date:yyyy-MM-dd}.");
         if (!year.IsActive || year.ClosedAt.HasValue) return new(409, "linked_entry_period_closed", $"{companyName} is closed for {date:yyyy-MM-dd}.");
         return null;
+    }
+
+    /// <summary>
+    /// Whether posting opens the missing year itself, as it does for any other entry (EnsureFiscalYearsThrough). Nothing is
+    /// created here, because the entry may still be refused.
+    /// </summary>
+    private bool PostingOpensYear(int companyId, DateTime date)
+    {
+        var setting = _db.CompanySettings.IgnoreQueryFilters().AsNoTracking().FirstOrDefault(s => s.CompanyId == companyId);
+        if (setting == null || date.Date < setting.BooksStartDate.Date) return false;
+        var code = FiscalYearCalculator.Containing(date, setting.FiscalYearPattern, setting.FiscalYearStartMonth).Code;
+        return !_db.FinancialYears.IgnoreQueryFilters().Any(y => y.CompanyId == companyId && y.FiscalYearCode == code);
     }
 
     private bool HasDuplicateBankIdentity(int workCompanyId, int personalCompanyId, Bank workBank)

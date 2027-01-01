@@ -234,6 +234,77 @@ public sealed class LinkedEntriesHttpTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ANewYearOpensInBothWorkspacesWhenALinkedEntryIsPostedOrReversed()
+    {
+        var (workId, personalId, workSlug) = await CreateLinkedWorkspaces(booksStart: ThisYear.AddYears(-1));
+        var accounts = await SeedAccounts(workId, personalId);
+        await AllowOnePersonToPost(workId);
+        Assert.Equal([ThisYear.Year - 1], YearsOf(workId));
+        Assert.Equal([ThisYear.Year - 1], YearsOf(personalId));
+
+        using var created = await Send(HttpMethod.Post, "/api/linked-entries", LinkedEntry(DateTime.UtcNow, accounts), workSlug);
+        Assert.True(created.StatusCode == HttpStatusCode.OK, await created.Content.ReadAsStringAsync());
+        using var json = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
+        Assert.Equal("Posted", json.RootElement.GetProperty("pair").GetProperty("state").GetString());
+        Assert.Equal([ThisYear.Year - 1, ThisYear.Year], YearsOf(workId));
+        Assert.Equal([ThisYear.Year - 1, ThisYear.Year], YearsOf(personalId));
+
+        using var reversed = await Send(HttpMethod.Post, $"/api/linked-entries/{Pub<LinkedEntryPair>(PairId(json))}/reverse",
+            new { date = Iso(ThisYear.AddYears(1)) }, workSlug);
+        Assert.True(reversed.StatusCode == HttpStatusCode.OK, await reversed.Content.ReadAsStringAsync());
+        Assert.Equal([ThisYear.Year - 1, ThisYear.Year, ThisYear.Year + 1], YearsOf(workId));
+        Assert.Equal([ThisYear.Year - 1, ThisYear.Year, ThisYear.Year + 1], YearsOf(personalId));
+    }
+
+    [Theory]
+    [InlineData("before the books start")]
+    [InlineData("in a gap")]
+    public async Task ADateNoYearCanCoverIsRefusedAndOpensNoYear(string date)
+    {
+        var (workId, personalId, workSlug) = await CreateLinkedWorkspaces();
+        var accounts = await SeedAccounts(workId, personalId);
+        if (date == "in a gap")
+        {
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApiDbContext>();
+            db.SuppressTenantSecurityCheck = true;
+            (await db.FinancialYears.IgnoreQueryFilters().SingleAsync(y => y.CompanyId == personalId)).EndDate = DateTime.UtcNow.Date.AddDays(-1);
+            await db.SaveChangesAsync();
+        }
+
+        using var refused = await Send(HttpMethod.Post, "/api/linked-entries",
+            LinkedEntry(date == "in a gap" ? DateTime.UtcNow : ThisYear.AddDays(-1), accounts), workSlug);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Contains("linked_entry_no_fiscal_year", await refused.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal([ThisYear.Year], YearsOf(workId));
+        Assert.Equal([ThisYear.Year], YearsOf(personalId));
+    }
+
+    private async Task AllowOnePersonToPost(int companyId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApiDbContext>();
+        db.SuppressTenantSecurityCheck = true;
+        var rule = await db.WorkspaceApprovalRules.IgnoreQueryFilters().SingleAsync(r => r.CompanyId == companyId
+            && r.OperationKey == Core.Authorization.AccessOperationCatalog.FinancialsJournalPost);
+        rule.RuleKind = WorkspaceApprovalRuleKind.SingleActorAllowed;
+        rule.Provenance = WorkspaceApprovalRuleProvenance.NewWorkspaceConfirmed;
+        await db.SaveChangesAsync();
+    }
+
+    private static string Iso(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static object LinkedEntry(DateTime date, (int WorkBankId, string WorkBankPub, string PersonalExpensePub, string PersonalBankPub) accounts) =>
+        new { kind = "Personal", date = Iso(date), amount = 25m, workBankAccountId = accounts.WorkBankPub, personalAccountId = accounts.PersonalExpensePub };
+
+    private int[] YearsOf(int companyId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        return scope.ServiceProvider.GetRequiredService<ApiDbContext>().FinancialYears.IgnoreQueryFilters()
+            .Where(y => y.CompanyId == companyId).OrderBy(y => y.StartDate).Select(y => y.StartDate.Year).ToArray();
+    }
+
+    [Fact]
     public async Task CompanyEntityAndMissingOrClosedYearsAreDeniedWithoutPosting()
     {
         var (workId, personalId, workSlug) = await CreateLinkedWorkspaces();
@@ -526,15 +597,11 @@ public sealed class LinkedEntriesHttpTests : IAsyncLifetime
         var (workId, personalId, workSlug) = await CreateLinkedWorkspaces();
         var accounts = await SeedAccounts(workId, personalId);
         int statementLineId;
+        await AllowOnePersonToPost(workId);
         using (var setup = _factory.Services.CreateScope())
         {
             var db = setup.ServiceProvider.GetRequiredService<ApiDbContext>();
             db.SuppressTenantSecurityCheck = true;
-            var rule = await db.WorkspaceApprovalRules.IgnoreQueryFilters().SingleAsync(r => r.CompanyId == workId
-                && r.OperationKey == Core.Authorization.AccessOperationCatalog.FinancialsJournalPost);
-            rule.RuleKind = WorkspaceApprovalRuleKind.SingleActorAllowed;
-            rule.Provenance = WorkspaceApprovalRuleProvenance.NewWorkspaceConfirmed;
-            await db.SaveChangesAsync();
             var import = new BankStatementImport { CompanyId = workId, BankId = accounts.WorkBankId,
                 Source = BankStatementSources.Csv, FileName = "linked.csv", ImportedAt = DateTime.UtcNow, ImportedBy = _userId };
             db.BankStatementImports.Add(import);
@@ -655,10 +722,14 @@ public sealed class LinkedEntriesHttpTests : IAsyncLifetime
         return (workBank.BankId, workBank.BankPub, expense.PublicId, personalBank.AccountPub);
     }
 
-    private async Task<(int WorkId, int PersonalId, string WorkSlug)> CreateLinkedWorkspaces()
+    private static DateTime ThisYear => new(DateTime.UtcNow.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>A workspace starts with only the year its books start in, which is this year unless a test says otherwise.</summary>
+    private async Task<(int WorkId, int PersonalId, string WorkSlug)> CreateLinkedWorkspaces(DateTime? booksStart = null)
     {
         const string workSlug = "linked-work";
-        using var work = await Send(HttpMethod.Post, "/api/organizations", new { name = "Linked work", slug = workSlug, currency = "USD" });
+        var booksStartDate = (booksStart ?? ThisYear).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        using var work = await Send(HttpMethod.Post, "/api/organizations", new { name = "Linked work", slug = workSlug, currency = "USD", booksStartDate });
         Assert.True(work.StatusCode == HttpStatusCode.Created, await work.Content.ReadAsStringAsync());
         using var workJson = JsonDocument.Parse(await work.Content.ReadAsStringAsync());
         var workPubId = workJson.RootElement.GetProperty("id").GetString()!;
@@ -666,7 +737,7 @@ public sealed class LinkedEntriesHttpTests : IAsyncLifetime
         using var personal = await Send(HttpMethod.Post, "/api/organizations/personal", new
         {
             name = "Linked personal", slug = "linked-personal", currency = "USD", linkWorkCompanyId = workPubId,
-            booksStartDate = "2026-01-01", fiscalYearPattern = "Calendar"
+            booksStartDate, fiscalYearPattern = "Calendar"
         });
         Assert.Equal(HttpStatusCode.Created, personal.StatusCode);
         using var personalJson = JsonDocument.Parse(await personal.Content.ReadAsStringAsync());
